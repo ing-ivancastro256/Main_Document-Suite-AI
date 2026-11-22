@@ -1,0 +1,88 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --bg-app: #FFFFFF;
+  --surface: #FFFFFF;
+  --surface-secondary: #F5F5F5;
+  --surface-raised: #FFFFFF;
+  --surface-neutral-muted: #E5E5E5;
+  --text: #292929;
+  --text-muted: #6F6F6F;
+  --border: #E5E5E5;
+  --border-hover: #C6C6C6;
+  --brand: #0F2B46;
+  --brand-text: #FFFFFF;
+  --primary: #0070C9;
+  --primary-hover: #0053A9;
+  --primary-text: #FFFFFF;
+  --active-bg: #E0F0FF;
+  --active-text: #0053A9;
+  --danger: #C34331;
+  --danger-hover: #9B3527;
+  --table-row-hover: #CFE7FF;
+
+  --info-bg: #E0F0FF;
+  --info-text: #00388D;
+  --success-bg: #DEFDEE;
+  --success-text: #004730;
+  --warning-bg: #FFF6C5;
+  --warning-text: #493D00;
+  --error-bg: #FFE9E5;
+  --error-text: #6F261C;
+}
+
+.dark {
+  --bg-app: #191919;
+  --surface: #292929;
+  --surface-secondary: #222222;
+  --surface-raised: #3E3E3E;
+  --surface-neutral-muted: #555555;
+  --text: #F5F5F5;
+  --text-muted: #ABABAB;
+  --border: #555555;
+  --border-hover: #757575;
+  --brand: #FFFFFF;
+  --brand-text: #191919;
+  --primary: #60AFFF;
+  --primary-hover: #42A2FF;
+  --primary-text: #191919;
+  --active-bg: #21374F;
+  --active-text: #60AFFF;
+  --danger: #E06C5A;
+  --danger-hover: #C34331;
+  --table-row-hover: #21374F;
+
+  --info-bg: #1D314A;
+  --info-text: #9ACAFF;
+  --success-bg: #143529;
+  --success-text: #6FE3B5;
+  --warning-bg: #3B3210;
+  --warning-text: #F3D467;
+  --error-bg: #40201C;
+  --error-text: #F29B8E;
+}
+
+@layer base {
+  html {
+    background-color: var(--bg-app);
+    color: var(--text);
+    font-family: var(--font-roboto), system-ui, -apple-system, sans-serif;
+  }
+
+  body {
+    background-color: var(--bg-app);
+    color: var(--text);
+    min-height: 100vh;
+    -webkit-font-smoothing: antialiased;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.font-mono-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+}
