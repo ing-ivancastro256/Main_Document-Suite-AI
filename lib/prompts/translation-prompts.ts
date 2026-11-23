@@ -5,7 +5,7 @@ export function buildAnalysisPrompt(params: {
   startText: string;
   candidatesText: string;
 }): string {
-  return `Eres un experto analizador de libros y documentos. El documento tiene ${params.pageCount} páginas.
+  return `Eres un experto analizador editorial de libros, manuales y documentos. El documento tiene ${params.pageCount} páginas.
 Las páginas del texto tienen marcadores ⟦P1⟧, ⟦P2⟧, ... Úsalos como números exactos de página.
 
 INICIO DEL DOCUMENTO (portada, copyright, índice, primeros capítulos):
@@ -14,16 +14,21 @@ ${params.startText}
 LÍNEAS CANDIDATAS A TÍTULOS (página: texto):
 ${params.candidatesText}
 
-Responde EXCLUSIVAMENTE con un JSON válido (sin texto antes ni después, sin markdown):
+Responde EXCLUSIVAMENTE con un JSON válido (sin texto antes ni después, sin bloques markdown):
 {
-  "titulo": "título completo del libro",
+  "titulo": "título completo del libro o documento",
   "autor": "autor(es) si aparece, o null",
   "idioma": "idioma original detectado en español (ej: Inglés, Francés)",
-  "tipo_documento": "ej: Libro técnico, Manual, Ensayo, Informe",
-  "tema_principal": "descripción breve en español (máx 2 frases) de qué trata",
+  "tipo_documento": "ej: Libro técnico, Manual, Guía, Ensayo, Informe",
+  "tema_principal": "descripción breve en español (1-2 frases) del tema central",
+  "resumen_general": "Resumen ejecutivo amplio y claro en español (2 a 4 párrafos): qué es el libro, de qué trata, por qué es importante este tema, qué problemas o dolores principales ataca y qué solución concreta entrega.",
+  "metodo_mecanismo": "Explica en español el método, mecanismo, sistema o enfoque principal que enseña o propone el libro para lograr resultados (o su estructura didáctica si es una guía).",
+  "cliente_ideal": "Describe en español quién es el lector o cliente ideal principal al que va dirigido el libro y otros perfiles secundarios de clientes/lectores que también pueden aprovecharlo.",
+  "indice_origen": "original | generado",
+  "indice_texto": "Índice completo del documento en texto plano limpio (una línea por entrada con salto de línea \\n, máximo 45 líneas). Si el libro ya incluye una tabla de contenidos o índice en sus primeras páginas, transcríbelo tal cual de forma limpia y marca indice_origen = 'original'. Si NO trae índice explícito, construye tú un índice completo y ordenado usando las secciones preliminares y capítulos reales del libro (ej. Portada, Descargo de responsabilidades, Prefacio, Introducción, Capítulos principales, Anexos, Conclusión / Despedida) y marca indice_origen = 'generado'.",
   "secciones": [
     {
-      "titulo": "título limpio de la sección",
+      "titulo": "título limpio del capítulo o sección estructural",
       "pagina_inicio": 1,
       "pagina_fin": 1,
       "nivel": 1,
@@ -32,12 +37,14 @@ Responde EXCLUSIVAMENTE con un JSON válido (sin texto antes ni después, sin ma
   ]
 }
 
-REGLAS PARA LAS SECCIONES:
-1. Cubre TODAS las páginas desde la 1 hasta la ${params.pageCount} sin huecos.
-2. Usa los números de página exactos de los marcadores ⟦PN⟧.
-3. Si hay tabla de contenidos (TOC), úsala como guía principal verificando el número de página real del marcador ⟦PN⟧.
-4. No dividas un capítulo en demasiadas subsecciones menores: máximo 25–30 secciones en total.
-5. Los títulos deben estar limpios (en el idioma original o claros) y sin caracteres extraños.`;
+REGLAS IMPORTANTES:
+1. "secciones" debe corresponder exactamente a los capítulos y partes reales del índice del documento, cubriendo TODAS las páginas desde la 1 hasta la ${params.pageCount} sin huecos.
+2. NUNCA dividas el libro arbitrariamente en bloques por páginas (prohibido crear secciones tipo "Páginas 1-2", "Páginas 3-4"). Cada entrada de "secciones" debe ser un capítulo real o sección preliminar/final del libro.
+3. Usa los números de página exactos de los marcadores ⟦PN⟧.
+4. Si hay tabla de contenidos (TOC) en el documento, úsala como fuente principal verificando las páginas reales de los marcadores ⟦PN⟧.
+5. No fragmentes un capítulo en decenas de subsecciones pequeñas: agrupa por capítulos principales (máximo 25–30 entradas).
+6. En "indice_texto" y en todos los campos usa SOLO texto plano legible (PROHIBIDO devolver HTML, etiquetas <...> o checkboxes).
+7. Responde ÚNICAMENTE con el objeto JSON válido (sin texto antes ni después, sin bloques \`\`\`json, sin HTML).`;
 }
 
 export function buildSectionSummaryPrompt(params: {

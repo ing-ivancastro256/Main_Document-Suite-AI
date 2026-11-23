@@ -33,6 +33,10 @@ export async function POST(req: NextRequest) {
     }
 
     const expectedCount = body.paragraphs.length;
+    const requestedModelId = body.modelId;
+    let activeModelId = body.modelId;
+    let fallbackTriggered = false;
+    let fallbackReason: string | undefined;
     let totalTokensIn = 0;
     let totalTokensOut = 0;
 
@@ -47,10 +51,16 @@ export async function POST(req: NextRequest) {
 
       const res = await invokeWithRateLimitRetry({
         providerId: body.providerId,
-        modelId: body.modelId,
+        modelId: activeModelId,
         apiKey: body.apiKey,
         prompt,
       });
+
+      if (res.fallbackTriggered) {
+        fallbackTriggered = true;
+        fallbackReason = res.fallbackReason;
+        activeModelId = res.usedModelId;
+      }
 
       totalTokensIn += res.tokensIn;
       totalTokensOut += res.tokensOut;
@@ -62,6 +72,10 @@ export async function POST(req: NextRequest) {
           tokensIn: totalTokensIn,
           tokensOut: totalTokensOut,
           warning: false,
+          requestedModelId,
+          usedModelId: activeModelId,
+          fallbackTriggered,
+          fallbackReason,
         });
       }
     }
@@ -80,10 +94,16 @@ export async function POST(req: NextRequest) {
 
       const res = await invokeWithRateLimitRetry({
         providerId: body.providerId,
-        modelId: body.modelId,
+        modelId: activeModelId,
         apiKey: body.apiKey,
         prompt,
       });
+
+      if (res.fallbackTriggered) {
+        fallbackTriggered = true;
+        fallbackReason = res.fallbackReason;
+        activeModelId = res.usedModelId;
+      }
 
       totalTokensIn += res.tokensIn;
       totalTokensOut += res.tokensOut;
@@ -97,6 +117,10 @@ export async function POST(req: NextRequest) {
       tokensIn: totalTokensIn,
       tokensOut: totalTokensOut,
       warning: true,
+      requestedModelId,
+      usedModelId: activeModelId,
+      fallbackTriggered,
+      fallbackReason,
     });
   } catch (err) {
     const message =

@@ -5,6 +5,7 @@ import type {
   DocumentAnalysis,
   DocumentRecord,
   DocumentSection,
+  ErrorLogEntry,
   Glossary,
   GlossaryTerm,
   Project,
@@ -73,6 +74,11 @@ export interface DataRepository {
   // Utilities
   listUtilityResults(): Promise<UtilityResult[]>;
   saveUtilityResult(result: UtilityResult): Promise<void>;
+
+  // Error Logs
+  listErrorLogs(limit?: number): Promise<ErrorLogEntry[]>;
+  addErrorLog(entry: ErrorLogEntry): Promise<void>;
+  clearErrorLogs(): Promise<void>;
 
   // Backup & Maintenance
   exportFullBackup(): Promise<BackupFile>;

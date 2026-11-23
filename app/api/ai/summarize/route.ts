@@ -36,6 +36,10 @@ export async function POST(req: NextRequest) {
       summary: response.text,
       tokensIn: response.tokensIn,
       tokensOut: response.tokensOut,
+      requestedModelId: response.requestedModelId,
+      usedModelId: response.usedModelId,
+      fallbackTriggered: response.fallbackTriggered,
+      fallbackReason: response.fallbackReason,
     });
   } catch (err) {
     const message =

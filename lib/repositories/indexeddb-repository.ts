@@ -8,6 +8,7 @@ import type {
   DocumentAnalysis,
   DocumentRecord,
   DocumentSection,
+  ErrorLogEntry,
   Glossary,
   GlossaryTerm,
   Project,
@@ -18,7 +19,8 @@ import type {
 } from '@/lib/types/domain';
 
 const DB_NAME = 'document_suite_ai_db';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
+const GEMINI_LITE_MIGRATION_KEY = 'docsuite_gemini_lite_default_v1';
 
 const STORES = {
   projects: 'projects',
@@ -33,6 +35,7 @@ const STORES = {
   aiProviders: 'aiProviders',
   activityLogs: 'activityLogs',
   utilityResults: 'utilityResults',
+  errorLogs: 'errorLogs',
 } as const;
 
 type StoreName = (typeof STORES)[keyof typeof STORES];
@@ -44,14 +47,28 @@ export const DEFAULT_AI_PROVIDERS: AIProviderConfig[] = [
     kind: 'text',
     enabled: true,
     apiKey: '',
-    defaultModelId: 'gemini-4-hydrogen',
+    defaultModelId: 'gemini-3.1-flash-lite',
     models: [
       {
+        id: 'gemini-3.1-flash-lite',
+        label: 'Gemini 3.1 Flash Lite (Por defecto / Más económico)',
+        inputPerMillionUsd: 0.075,
+        outputPerMillionUsd: 0.3,
+        notes: 'Modelo por defecto: rápido, estable y de menor costo.',
+      },
+      {
+        id: 'gemini-3.5-flash-lite',
+        label: 'Gemini 3.5 Flash Lite',
+        inputPerMillionUsd: 0.1,
+        outputPerMillionUsd: 0.4,
+        notes: 'Versión 3.5 Flash Lite rápida y ligera para análisis y traducción.',
+      },
+      {
         id: 'gemini-4-hydrogen',
-        label: 'Gemini 4 Hydrogen (Rápido / Por defecto)',
+        label: 'Gemini 4 Hydrogen (Rápido / Balanceado)',
         inputPerMillionUsd: 0.15,
         outputPerMillionUsd: 0.6,
-        notes: 'Modelo recomendado para análisis y traducción general.',
+        notes: 'Modelo equilibrado para análisis y traducción general.',
       },
       {
         id: 'gemini-4-neon',
@@ -59,13 +76,6 @@ export const DEFAULT_AI_PROVIDERS: AIProviderConfig[] = [
         inputPerMillionUsd: 1.25,
         outputPerMillionUsd: 5.0,
         notes: 'Para textos técnicos complejos o literarios exigentes.',
-      },
-      {
-        id: 'gemini-3.1-flash-lite',
-        label: 'Gemini 3.1 Flash Lite (Económico)',
-        inputPerMillionUsd: 0.075,
-        outputPerMillionUsd: 0.3,
-        notes: 'Menor costo para resúmenes y borradores rápidos.',
       },
     ],
   },
@@ -363,6 +373,19 @@ function normalizeProvidersList(list: AIProviderConfig[]): AIProviderConfig[] {
 
     if (raw.id === 'gemini') {
       models = models.filter((m) => !deprecatedGeminiPattern.test(m.id));
+      const lite31Default = def?.models.find((m) => m.id === 'gemini-3.1-flash-lite');
+      const existingLite31 = models.find((m) => m.id === 'gemini-3.1-flash-lite');
+      const lite35Default = def?.models.find((m) => m.id === 'gemini-3.5-flash-lite');
+      const existingLite35 = models.find((m) => m.id === 'gemini-3.5-flash-lite');
+      const others = models.filter(
+        (m) => m.id !== 'gemini-3.1-flash-lite' && m.id !== 'gemini-3.5-flash-lite'
+      );
+      const nextModels: AIModelRate[] = [];
+      if (existingLite31) nextModels.push(existingLite31);
+      else if (lite31Default) nextModels.push(lite31Default);
+      if (existingLite35) nextModels.push(existingLite35);
+      else if (lite35Default) nextModels.push(lite35Default);
+      models = [...nextModels, ...others];
     }
 
     if (models.length === 0 && def) {
@@ -412,6 +435,27 @@ export class IndexedDBRepository implements DataRepository {
     const existing = await getAllFromStore<AIProviderConfig>(STORES.aiProviders);
     if (existing.length === 0) {
       await putManyInStore(STORES.aiProviders, DEFAULT_AI_PROVIDERS);
+    } else if (typeof window !== 'undefined') {
+      try {
+        const migrated = window.localStorage.getItem(GEMINI_LITE_MIGRATION_KEY);
+        if (!migrated) {
+          const gemini = existing.find((p) => p.id === 'gemini');
+          if (gemini) {
+            const normalizedGemini = normalizeProvidersList([gemini]).find(
+              (p) => p.id === 'gemini'
+            );
+            if (normalizedGemini) {
+              await putInStore(STORES.aiProviders, {
+                ...normalizedGemini,
+                defaultModelId: 'gemini-3.1-flash-lite',
+              });
+            }
+          }
+          window.localStorage.setItem(GEMINI_LITE_MIGRATION_KEY, '1');
+        }
+      } catch {
+        // ignore localStorage restrictions
+      }
     }
     this.providersSeeded = true;
   }
@@ -632,6 +676,20 @@ export class IndexedDBRepository implements DataRepository {
     await putInStore(STORES.utilityResults, result);
   }
 
+  async listErrorLogs(limit?: number): Promise<ErrorLogEntry[]> {
+    const all = await getAllFromStore<ErrorLogEntry>(STORES.errorLogs);
+    const sorted = all.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    return typeof limit === 'number' ? sorted.slice(0, limit) : sorted;
+  }
+
+  async addErrorLog(entry: ErrorLogEntry): Promise<void> {
+    await putInStore(STORES.errorLogs, entry);
+  }
+
+  async clearErrorLogs(): Promise<void> {
+    await clearStore(STORES.errorLogs);
+  }
+
   async exportFullBackup(): Promise<BackupFile> {
     await this.ensureDefaultProviders();
     const [
@@ -647,6 +705,7 @@ export class IndexedDBRepository implements DataRepository {
       aiProviders,
       activityLogs,
       utilityResults,
+      errorLogs,
     ] = await Promise.all([
       getAllFromStore<Project>(STORES.projects),
       getAllFromStore<Glossary>(STORES.glossaries),
@@ -660,6 +719,7 @@ export class IndexedDBRepository implements DataRepository {
       getAllFromStore<AIProviderConfig>(STORES.aiProviders),
       getAllFromStore<ActivityLog>(STORES.activityLogs),
       getAllFromStore<UtilityResult>(STORES.utilityResults),
+      getAllFromStore<ErrorLogEntry>(STORES.errorLogs),
     ]);
 
     const now = new Date().toISOString();
@@ -684,6 +744,7 @@ export class IndexedDBRepository implements DataRepository {
         aiProviders,
         activityLogs,
         utilityResults,
+        errorLogs,
       },
     };
   }
@@ -716,6 +777,7 @@ export class IndexedDBRepository implements DataRepository {
       ),
       putManyInStore(STORES.activityLogs, d.activityLogs ?? []),
       putManyInStore(STORES.utilityResults, d.utilityResults ?? []),
+      putManyInStore(STORES.errorLogs, d.errorLogs ?? []),
     ]);
 
     if (backup.preferences) {
@@ -744,6 +806,7 @@ export class IndexedDBRepository implements DataRepository {
       this.listVersions(),
       this.listActivity(),
       this.listUtilityResults(),
+      this.listErrorLogs(),
     ]);
   }
 }
@@ -763,6 +826,7 @@ export function getCachedSnapshot() {
     versions: sortByCreated(getCachedStore<TranslationVersion>(STORES.translationVersions)),
     activities: sortByCreated(getCachedStore<ActivityLog>(STORES.activityLogs)),
     utilityResults: sortByCreated(getCachedStore<UtilityResult>(STORES.utilityResults)),
+    errorLogs: sortByCreated(getCachedStore<ErrorLogEntry>(STORES.errorLogs)),
     providers: (() => {
       const raw = getCachedStore<AIProviderConfig>(STORES.aiProviders);
       return raw ? normalizeProvidersList(raw) : null;

@@ -27,6 +27,7 @@ import {
 } from '@/components/ui/FormControls';
 import { StatusBadge } from '@/components/ui/StatusBadge';
 import { readDocumentFile } from '@/lib/documents/file-reader';
+import { recordAppError } from '@/lib/errors/error-logger';
 import {
   compactPdfFile,
   convertDocumentFormat,
@@ -79,6 +80,7 @@ export function UtilitiesView() {
 
   // 1. Convert state
   const [convertFile, setConvertFile] = React.useState<File | null>(null);
+  const [convertDragging, setConvertDragging] = React.useState(false);
   const [targetFormat, setTargetFormat] = React.useState<ConversionTargetFormat>('md');
   const [converting, setConverting] = React.useState(false);
   const [convertResult, setConvertResult] = React.useState<ConversionOutput | null>(null);
@@ -177,9 +179,14 @@ export function UtilitiesView() {
       });
       notify({ tone: 'success', title: 'Conversión lista para previsualizar y descargar' });
     } catch (err) {
+      const entry = await recordAppError({
+        module: 'Utilidades',
+        action: `Conversión a ${targetFormat.toUpperCase()}`,
+        error: err,
+      });
       notify({
         tone: 'error',
-        title: 'No se pudo convertir el archivo',
+        title: `No se pudo convertir el archivo (${entry.code})`,
         description: err instanceof Error ? err.message : undefined,
       });
     } finally {
@@ -468,24 +475,47 @@ export function UtilitiesView() {
             </CardHeader>
             <CardBody className="space-y-4">
               <div>
-                <FieldLabel>Archivo origen (PDF, MD o TXT)</FieldLabel>
-                <label className="flex items-center justify-center gap-2 h-10 px-4 rounded-[6px] border border-[var(--border)] bg-[var(--surface-secondary)] hover:bg-[var(--surface)] text-sm font-medium cursor-pointer">
-                  <Upload className="w-4 h-4" />
-                  <span className="truncate">
-                    {convertFile ? convertFile.name : 'Elegir archivo...'}
-                  </span>
-                  <input
-                    type="file"
-                    accept=".pdf,.txt,.md,.markdown"
-                    onChange={(e) => {
-                      const f = e.target.files?.[0] ?? null;
-                      e.target.value = '';
-                      setConvertFile(f);
+                <FieldLabel>Archivo origen (PDF, Word .docx, ePub, MD o TXT)</FieldLabel>
+                <div
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    setConvertDragging(true);
+                  }}
+                  onDragLeave={() => setConvertDragging(false)}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    setConvertDragging(false);
+                    const dropped = e.dataTransfer.files?.[0] ?? null;
+                    if (dropped) {
+                      setConvertFile(dropped);
                       setConvertResult(null);
-                    }}
-                    className="hidden"
-                  />
-                </label>
+                    }
+                  }}
+                  className={cn(
+                    'rounded-[8px] border-2 border-dashed p-3 transition-colors',
+                    convertDragging
+                      ? 'border-[var(--primary)] bg-[var(--active-bg)]'
+                      : 'border-[var(--border)] bg-[var(--surface-secondary)]'
+                  )}
+                >
+                  <label className="flex items-center justify-center gap-2 h-9 px-3 rounded-[6px] border border-[var(--border)] bg-[var(--surface)] hover:bg-[var(--surface-secondary)] text-xs font-medium cursor-pointer">
+                    <Upload className="w-4 h-4 shrink-0" />
+                    <span className="truncate">
+                      {convertFile ? convertFile.name : 'Arrastra o elige archivo...'}
+                    </span>
+                    <input
+                      type="file"
+                      accept=".pdf,.docx,.epub,.txt,.md,.markdown,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/epub+zip,text/plain,text/markdown"
+                      onChange={(e) => {
+                        const f = e.target.files?.[0] ?? null;
+                        e.target.value = '';
+                        setConvertFile(f);
+                        setConvertResult(null);
+                      }}
+                      className="hidden"
+                    />
+                  </label>
+                </div>
               </div>
 
               <div>

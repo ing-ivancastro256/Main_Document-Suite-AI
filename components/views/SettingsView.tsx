@@ -2,7 +2,9 @@
 
 import * as React from 'react';
 import {
+  AlertTriangle,
   Check,
+  Copy,
   Download,
   Eye,
   EyeOff,
@@ -17,17 +19,20 @@ import { AlertBanner } from '@/components/ui/AlertBanner';
 import { Button } from '@/components/ui/Button';
 import { Card, CardBody, CardHeader } from '@/components/ui/Card';
 import { ConfirmModal } from '@/components/ui/ConfirmModal';
+import { EmptyState } from '@/components/ui/EmptyState';
 import {
   FieldLabel,
   SelectInput,
   TextInput,
 } from '@/components/ui/FormControls';
 import { StatusBadge } from '@/components/ui/StatusBadge';
+import { formatErrorReportForAI, recordAppError } from '@/lib/errors/error-logger';
 import { getCachedSnapshot, getRepository } from '@/lib/repositories';
 import type {
   AIModelRate,
   AIProviderConfig,
   BackupFile,
+  ErrorLogEntry,
 } from '@/lib/types/domain';
 import {
   cn,
@@ -37,7 +42,7 @@ import {
   TARGET_LANGUAGES,
 } from '@/lib/utils';
 
-type SettingsTab = 'proveedores' | 'respaldo' | 'preferencias';
+type SettingsTab = 'proveedores' | 'respaldo' | 'preferencias' | 'errores';
 
 export function SettingsView({
   initialTab = 'proveedores',
@@ -72,13 +77,32 @@ export function SettingsView({
   const [confirmClearOpen, setConfirmClearOpen] = React.useState(false);
   const [clearing, setClearing] = React.useState(false);
 
+  // Error log state
+  const [errorLogs, setErrorLogs] = React.useState<ErrorLogEntry[]>(
+    initialSnap.errorLogs ?? []
+  );
+  const [selectedErrorId, setSelectedErrorId] = React.useState<string | null>(null);
+  const [confirmClearErrorsOpen, setConfirmClearErrorsOpen] = React.useState(false);
+  const [clearingErrors, setClearingErrors] = React.useState(false);
+  const [copiedErrorId, setCopiedErrorId] = React.useState<string | null>(null);
+
+  const refreshErrorLogs = React.useCallback(async () => {
+    try {
+      const logs = await getRepository().listErrorLogs();
+      setErrorLogs(logs);
+    } catch {
+      // ignore
+    }
+  }, []);
+
   React.useEffect(() => {
     let mounted = true;
-    getRepository()
-      .listProviders()
-      .then((list) => {
+    const repo = getRepository();
+    Promise.all([repo.listProviders(), repo.listErrorLogs()])
+      .then(([list, logs]) => {
         if (!mounted) return;
         setProviders(list);
+        setErrorLogs(logs);
         setLoading(false);
       })
       .catch(() => {
@@ -129,16 +153,31 @@ export function SettingsView({
           description: data.message,
         });
       } else {
+        const entry = await recordAppError({
+          module: 'Configuración · Proveedores',
+          action: `Probar conexión (${provider.name})`,
+          error: data.error || 'Error de conexión con el proveedor.',
+          requestedModelId: effectiveModelId,
+          httpStatus: res.status,
+        });
+        await refreshErrorLogs();
         notify({
           tone: 'error',
-          title: `${provider.name}: error de conexión`,
+          title: `${provider.name}: error de conexión (${entry.code})`,
           description: data.error,
         });
       }
     } catch (err) {
+      const entry = await recordAppError({
+        module: 'Configuración · Proveedores',
+        action: `Probar conexión (${provider.name})`,
+        error: err,
+        requestedModelId: effectiveModelId,
+      });
+      await refreshErrorLogs();
       notify({
         tone: 'error',
-        title: 'No se pudo probar la conexión',
+        title: `No se pudo probar la conexión (${entry.code})`,
         description: err instanceof Error ? err.message : undefined,
       });
     } finally {
@@ -274,8 +313,12 @@ export function SettingsView({
     try {
       const repo = getRepository();
       await repo.importFullBackup(pendingBackup, importMode);
-      const refreshedProviders = await repo.listProviders();
+      const [refreshedProviders, refreshedLogs] = await Promise.all([
+        repo.listProviders(),
+        repo.listErrorLogs(),
+      ]);
       setProviders(refreshedProviders);
+      setErrorLogs(refreshedLogs);
       if (pendingBackup.preferences) {
         updatePreferences(pendingBackup.preferences);
       }
@@ -304,12 +347,48 @@ export function SettingsView({
     try {
       const repo = getRepository();
       await repo.clearAllData();
-      const list = await repo.listProviders();
+      const [list, logs] = await Promise.all([
+        repo.listProviders(),
+        repo.listErrorLogs(),
+      ]);
       setProviders(list);
+      setErrorLogs(logs);
       setConfirmClearOpen(false);
       notify({ tone: 'success', title: 'Datos locales eliminados' });
     } finally {
       setClearing(false);
+    }
+  };
+
+  const handleClearErrorLogs = async () => {
+    setClearingErrors(true);
+    try {
+      await getRepository().clearErrorLogs();
+      setErrorLogs([]);
+      setSelectedErrorId(null);
+      setConfirmClearErrorsOpen(false);
+      notify({ tone: 'success', title: 'Registro de errores limpiado' });
+    } finally {
+      setClearingErrors(false);
+    }
+  };
+
+  const handleCopyErrorReport = async (entry: ErrorLogEntry) => {
+    try {
+      await navigator.clipboard.writeText(formatErrorReportForAI(entry));
+      setCopiedErrorId(entry.id);
+      setTimeout(() => {
+        setCopiedErrorId((curr) => (curr === entry.id ? null : curr));
+      }, 2000);
+      notify({
+        tone: 'success',
+        title: `Reporte ${entry.code} copiado al portapapeles`,
+      });
+    } catch {
+      notify({
+        tone: 'error',
+        title: 'No se pudo copiar el reporte',
+      });
     }
   };
 
@@ -324,13 +403,14 @@ export function SettingsView({
       <div
         role="tablist"
         aria-label="Secciones de configuración"
-        className="flex items-center gap-1 p-1 bg-[var(--surface-secondary)] border border-[var(--border)] rounded-[8px] w-fit mb-6"
+        className="flex flex-wrap items-center gap-1 p-1 bg-[var(--surface-secondary)] border border-[var(--border)] rounded-[8px] w-fit mb-6"
       >
         {(
           [
             ['proveedores', 'Proveedores de IA'],
             ['respaldo', 'Respaldo'],
             ['preferencias', 'Preferencias'],
+            ['errores', 'Registro de errores'],
           ] as Array<[SettingsTab, string]>
         ).map(([tabKey, label]) => (
           <button
@@ -340,13 +420,18 @@ export function SettingsView({
             aria-selected={activeTab === tabKey}
             onClick={() => setActiveTab(tabKey)}
             className={cn(
-              'px-3.5 py-2 text-xs font-medium rounded-[6px] transition-colors whitespace-nowrap cursor-pointer',
+              'inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-[6px] transition-colors whitespace-nowrap cursor-pointer',
               activeTab === tabKey
                 ? 'bg-[var(--surface)] text-[var(--text)] shadow-xs border border-[var(--border)]'
                 : 'text-[var(--text-muted)] hover:text-[var(--text)]'
             )}
           >
-            {label}
+            <span>{label}</span>
+            {tabKey === 'errores' && errorLogs.length > 0 && (
+              <span className="px-1.5 py-0.5 text-[10px] rounded-[4px] bg-[var(--error-bg)] text-[var(--error-text)] tabular-nums">
+                {errorLogs.length}
+              </span>
+            )}
           </button>
         ))}
       </div>
@@ -811,6 +896,134 @@ export function SettingsView({
         </Card>
       )}
 
+      {activeTab === 'errores' && (
+        <div className="space-y-4">
+          <Card>
+            <CardHeader className="flex-wrap">
+              <div>
+                <h2 className="text-base font-medium text-[var(--text)]">
+                  Registro de errores ({errorLogs.length})
+                </h2>
+                <p className="text-xs text-[var(--text-muted)] mt-0.5">
+                  Cada fallo queda guardado localmente en IndexedDB con su código único, módulo,
+                  modelo solicitado/usado y detalle técnico para diagnóstico rápido.
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => void refreshErrorLogs()}
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>Actualizar</span>
+                </Button>
+                <Button
+                  size="sm"
+                  variant="danger"
+                  disabled={errorLogs.length === 0}
+                  onClick={() => setConfirmClearErrorsOpen(true)}
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>Limpiar registro</span>
+                </Button>
+              </div>
+            </CardHeader>
+            <CardBody>
+              {errorLogs.length === 0 ? (
+                <EmptyState
+                  icon={AlertTriangle}
+                  title="No hay errores registrados"
+                  description="Cuando ocurra un fallo al leer un archivo o al consultar un modelo de IA se guardará aquí con su código único."
+                />
+              ) : (
+                <div className="divide-y divide-[var(--border)]">
+                  {errorLogs.map((entry) => {
+                    const expanded = selectedErrorId === entry.id;
+                    return (
+                      <div key={entry.id} className="py-3 first:pt-0 last:pb-0 space-y-2">
+                        <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setSelectedErrorId(expanded ? null : entry.id)
+                            }
+                            className="text-left flex-1 min-w-0 cursor-pointer space-y-1"
+                          >
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className="px-2 py-0.5 rounded-[4px] border border-[var(--border)] bg-[var(--error-bg)] text-[var(--error-text)] font-mono-code text-[11px] font-medium">
+                                {entry.code}
+                              </span>
+                              <span className="text-xs font-medium text-[var(--text)]">
+                                {entry.module}
+                              </span>
+                              <span className="text-xs text-[var(--text-muted)]">
+                                · {entry.action}
+                              </span>
+                              {entry.httpStatus && (
+                                <span className="text-[11px] font-mono-code text-[var(--text-muted)]">
+                                  HTTP {entry.httpStatus}
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-xs text-[var(--text)] break-words">
+                              {entry.summary}
+                            </p>
+                            <p className="text-[11px] text-[var(--text-muted)] tabular-nums">
+                              {formatDateTime(entry.createdAt)}
+                              {entry.requestedModelId &&
+                                ` · Modelo solicitado: ${entry.requestedModelId}`}
+                              {entry.usedModelId &&
+                                entry.usedModelId !== entry.requestedModelId &&
+                                ` · Ejecutado: ${entry.usedModelId}`}
+                            </p>
+                          </button>
+
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <Button
+                              size="sm"
+                              variant="secondary"
+                              onClick={() => void handleCopyErrorReport(entry)}
+                            >
+                              {copiedErrorId === entry.id ? (
+                                <Check className="w-3.5 h-3.5" />
+                              ) : (
+                                <Copy className="w-3.5 h-3.5" />
+                              )}
+                              <span>Copiar reporte para IA</span>
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              onClick={() =>
+                                setSelectedErrorId(expanded ? null : entry.id)
+                              }
+                            >
+                              {expanded ? 'Ocultar' : 'Ver detalle'}
+                            </Button>
+                          </div>
+                        </div>
+
+                        {expanded && (
+                          <div className="p-3 rounded-[6px] bg-[var(--surface-secondary)] border border-[var(--border)] space-y-2">
+                            <p className="text-[11px] font-medium text-[var(--text-muted)] uppercase tracking-wide">
+                              Detalle técnico completo
+                            </p>
+                            <pre className="text-xs font-mono-code whitespace-pre-wrap break-words text-[var(--text)] max-h-64 overflow-y-auto leading-relaxed">
+                              {entry.detail}
+                            </pre>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </CardBody>
+          </Card>
+        </div>
+      )}
+
       <ConfirmModal
         open={confirmClearOpen}
         title="Borrar todos los datos locales"
@@ -820,6 +1033,17 @@ export function SettingsView({
         loading={clearing}
         onConfirm={handleClearAllData}
         onCancel={() => setConfirmClearOpen(false)}
+      />
+
+      <ConfirmModal
+        open={confirmClearErrorsOpen}
+        title="Limpiar registro de errores"
+        description={`Se eliminarán los ${errorLogs.length} registros de errores almacenados en este navegador.`}
+        confirmLabel="Limpiar registro"
+        danger
+        loading={clearingErrors}
+        onConfirm={() => void handleClearErrorLogs()}
+        onCancel={() => setConfirmClearErrorsOpen(false)}
       />
 
       <ConfirmModal

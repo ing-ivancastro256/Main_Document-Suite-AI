@@ -61,8 +61,15 @@ import type {
   SavedBrandingExtraction,
   WcagContrastPair,
 } from '@/lib/branding/types';
+import { recordAppError } from '@/lib/errors/error-logger';
 import { getCachedSnapshot, getRepository } from '@/lib/repositories';
-import { cn, formatDateTime, formatFileSize, generateId } from '@/lib/utils';
+import {
+  cn,
+  formatDateTime,
+  formatFileSize,
+  generateId,
+  parseJsonResponseSafely,
+} from '@/lib/utils';
 
 type PipelineStage =
   | 'idle'
@@ -121,10 +128,38 @@ const SOURCE_LABELS: Record<BrandingSourceType, string> = {
 };
 
 const DEFAULT_GEMINI_MODELS = [
-  { id: 'gemini-4-neon', label: 'Gemini 4 Neon (Pro)' },
+  { id: 'gemini-3.1-flash-lite', label: 'Gemini 3.1 Flash Lite (Por defecto)' },
+  { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash Lite' },
   { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen (Flash)' },
-  { id: 'gemini-3.1-flash-lite', label: 'Gemini 3.1 Flash Lite' },
+  { id: 'gemini-4-neon', label: 'Gemini 4 Neon (Pro)' },
 ];
+
+function mergeGeminiModels(
+  savedModels?: Array<{ id: string; label: string }>
+): Array<{ id: string; label: string }> {
+  const result: Array<{ id: string; label: string }> = [];
+  const seen = new Set<string>();
+  for (const def of DEFAULT_GEMINI_MODELS) {
+    const match = savedModels?.find((m) => m.id === def.id);
+    result.push(match ?? def);
+    seen.add(def.id);
+  }
+  for (const m of savedModels ?? []) {
+    if (!seen.has(m.id)) {
+      result.push(m);
+      seen.add(m.id);
+    }
+  }
+  return result;
+}
+
+function getGeminiModelLabel(
+  models: Array<{ id: string; label: string }>,
+  modelId?: string
+): string {
+  if (!modelId) return '';
+  return models.find((m) => m.id === modelId)?.label ?? modelId;
+}
 
 function fileToBase64(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -206,7 +241,7 @@ function formatErrorForUser(raw: string): string {
     return 'Sin conexión o el servidor local no respondió. Verifica tu conexión a internet e inténtalo de nuevo.';
   }
   if (lower.includes('429') || lower.includes('quota') || lower.includes('resource_exhausted')) {
-    return 'Se alcanzó el límite de uso o cuota del modelo de Gemini. Espera unos segundos y vuelve a intentarlo, o cambia temporalmente a otro modelo (como Gemini 4 Hydrogen).';
+    return 'Se alcanzó el límite de uso o cuota del modelo de Gemini. El servidor intentó cambiar automáticamente al modelo de respaldo; espera unos segundos y vuelve a intentarlo.';
   }
   if (lower.includes('llave api') || lower.includes('api key') || lower.includes('401') || lower.includes('403')) {
     return 'Clave de API no disponible o rechazada. Revisa la configuración de Gemini en el apartado Configuración > Proveedores de IA.';
@@ -486,11 +521,11 @@ export function BrandingView() {
     [initialSnap]
   );
 
-  const [geminiModels, setGeminiModels] = React.useState(
-    initialGemini?.models?.length ? initialGemini.models : DEFAULT_GEMINI_MODELS
+  const [geminiModels, setGeminiModels] = React.useState(() =>
+    mergeGeminiModels(initialGemini?.models)
   );
   const [selectedModelId, setSelectedModelId] = React.useState(
-    initialGemini?.defaultModelId || 'gemini-4-neon'
+    initialGemini?.defaultModelId || 'gemini-3.1-flash-lite'
   );
   const [geminiUserApiKey, setGeminiUserApiKey] = React.useState(
     initialGemini?.apiKey ?? ''
@@ -567,7 +602,7 @@ export function BrandingView() {
         if (!active) return;
         const gem = providers.find((p) => p.id === 'gemini');
         if (gem) {
-          if (gem.models.length > 0) setGeminiModels(gem.models);
+          setGeminiModels(mergeGeminiModels(gem.models));
           if (gem.defaultModelId) setSelectedModelId(gem.defaultModelId);
           setGeminiUserApiKey(gem.apiKey ?? '');
         }
@@ -651,8 +686,16 @@ export function BrandingView() {
     record: SavedBrandingExtraction;
     targetDestinations: BrandingDestination[];
     partialMarkdown?: string;
+    overrideModelId?: string;
     signal: AbortSignal;
-  }): Promise<{ finalMarkdown: string; truncated: boolean }> => {
+  }): Promise<{
+    finalMarkdown: string;
+    truncated: boolean;
+    requestedModelId?: string;
+    usedModelId?: string;
+    fallbackTriggered?: boolean;
+    fallbackReason?: string;
+  }> => {
     const destKey = params.targetDestinations.join(' + ');
     setActiveDestinationKey(destKey);
     setTruncatedNotice(false);
@@ -660,12 +703,14 @@ export function BrandingView() {
     let accumulated = params.partialMarkdown ?? '';
     setStreamingMarkdown(accumulated);
 
+    const requestModel = params.overrideModelId || selectedModelId;
+
     const response = await fetch('/api/ai/branding/generate', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       signal: params.signal,
       body: JSON.stringify({
-        modelId: selectedModelId,
+        modelId: requestModel,
         apiKey: geminiUserApiKey || undefined,
         projectName: params.record.projectName,
         destinations: params.targetDestinations,
@@ -678,18 +723,24 @@ export function BrandingView() {
     if (!response.ok || !response.body) {
       let errMessage = 'No se pudo generar el documento Markdown.';
       try {
-        const errPayload = (await response.json()) as { error?: string };
+        const errPayload = await parseJsonResponseSafely<{ error?: string }>(response);
         if (errPayload.error) errMessage = errPayload.error;
-      } catch {
-        // ignore
+      } catch (parseErr) {
+        if (parseErr instanceof Error && parseErr.message) {
+          errMessage = parseErr.message;
+        }
       }
-      throw new Error(errMessage);
+      throw Object.assign(new Error(errMessage), { httpStatus: response.status });
     }
 
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
     let truncated = false;
+    let requestedModelId: string | undefined = requestModel;
+    let usedModelId: string | undefined = requestModel;
+    let fallbackTriggered = false;
+    let fallbackReason: string | undefined;
 
     while (true) {
       const { value, done } = await reader.read();
@@ -706,6 +757,10 @@ export function BrandingView() {
           text?: string;
           truncated?: boolean;
           error?: string;
+          requestedModelId?: string;
+          usedModelId?: string;
+          fallbackTriggered?: boolean;
+          fallbackReason?: string;
         };
         if (evt.type === 'delta' && evt.text) {
           accumulated += evt.text;
@@ -714,6 +769,10 @@ export function BrandingView() {
           throw new Error(evt.error || 'Error durante la generación en streaming.');
         } else if (evt.type === 'done') {
           truncated = Boolean(evt.truncated);
+          if (evt.requestedModelId) requestedModelId = evt.requestedModelId;
+          if (evt.usedModelId) usedModelId = evt.usedModelId;
+          if (evt.fallbackTriggered) fallbackTriggered = true;
+          if (evt.fallbackReason) fallbackReason = evt.fallbackReason;
         }
       }
     }
@@ -725,12 +784,20 @@ export function BrandingView() {
           text?: string;
           truncated?: boolean;
           error?: string;
+          requestedModelId?: string;
+          usedModelId?: string;
+          fallbackTriggered?: boolean;
+          fallbackReason?: string;
         };
         if (evt.type === 'delta' && evt.text) {
           accumulated += evt.text;
           setStreamingMarkdown(accumulated);
         } else if (evt.type === 'done') {
           truncated = Boolean(evt.truncated);
+          if (evt.requestedModelId) requestedModelId = evt.requestedModelId;
+          if (evt.usedModelId) usedModelId = evt.usedModelId;
+          if (evt.fallbackTriggered) fallbackTriggered = true;
+          if (evt.fallbackReason) fallbackReason = evt.fallbackReason;
         } else if (evt.type === 'error') {
           throw new Error(evt.error || 'Error al finalizar la generación.');
         }
@@ -739,7 +806,14 @@ export function BrandingView() {
       }
     }
 
-    return { finalMarkdown: accumulated, truncated };
+    return {
+      finalMarkdown: accumulated,
+      truncated,
+      requestedModelId,
+      usedModelId,
+      fallbackTriggered,
+      fallbackReason,
+    };
   };
 
   const handleGenerate = async () => {
@@ -789,6 +863,8 @@ export function BrandingView() {
     } | null = null;
     let originalFileData: SavedBrandingExtraction['originalFile'] = null;
 
+    let activeUsedModel = selectedModelId;
+
     let currentRecord: SavedBrandingExtraction = {
       id: recordId,
       createdAt: nowIso,
@@ -803,6 +879,8 @@ export function BrandingView() {
       contrasts: [],
       markdowns: {},
       status: 'parcial',
+      requestedModelId: selectedModelId,
+      usedModelId: selectedModelId,
     };
 
     try {
@@ -890,20 +968,45 @@ export function BrandingView() {
         }),
       });
 
-      const extractJson = (await extractRes.json()) as {
+      const extractJson = await parseJsonResponseSafely<{
         extraction?: BrandingExtractionJSON;
         error?: string;
-      };
+        requestedModelId?: string;
+        usedModelId?: string;
+        fallbackTriggered?: boolean;
+        fallbackReason?: string;
+      }>(extractRes);
 
       if (!extractRes.ok || !extractJson.extraction) {
-        throw new Error(
-          extractJson.error || 'No se pudo completar la extracción de estilos.'
+        throw Object.assign(
+          new Error(extractJson.error || 'No se pudo completar la extracción de estilos.'),
+          { httpStatus: extractRes.status }
         );
+      }
+
+      const step1RequestedModel = extractJson.requestedModelId || selectedModelId;
+      const step1UsedModel = extractJson.usedModelId || selectedModelId;
+      const step1Fallback = Boolean(extractJson.fallbackTriggered);
+      const step1FallbackReason = extractJson.fallbackReason;
+      activeUsedModel = step1UsedModel;
+
+      if (step1Fallback) {
+        notify({
+          tone: 'warning',
+          title: `Extracción continuada con ${getGeminiModelLabel(geminiModels, step1UsedModel)}`,
+          description:
+            step1FallbackReason ||
+            'El modelo elegido falló o estuvo saturado en el paso 1.',
+        });
       }
 
       currentRecord = {
         ...currentRecord,
         extraction: extractJson.extraction,
+        requestedModelId: step1RequestedModel,
+        usedModelId: step1UsedModel,
+        fallbackTriggered: step1Fallback,
+        fallbackReason: step1FallbackReason,
         updatedAt: new Date().toISOString(),
       };
 
@@ -926,35 +1029,58 @@ export function BrandingView() {
       // Stage 4: Generando el documento... (Step 2 streaming)
       setStage('generating');
       const destKey = destinations.join(' + ');
-      const { finalMarkdown, truncated } = await runStep2Stream({
+      const step2Result = await runStep2Stream({
         record: currentRecord,
         targetDestinations: destinations,
+        overrideModelId: step1UsedModel,
         signal: controller.signal,
       });
+
+      const finalUsedModel = step2Result.usedModelId || step1UsedModel;
+      const finalFallback = step1Fallback || Boolean(step2Result.fallbackTriggered);
+      const finalFallbackReason =
+        step2Result.fallbackReason || step1FallbackReason;
+      activeUsedModel = finalUsedModel;
 
       const updatedRecord: SavedBrandingExtraction = {
         ...currentRecord,
         markdowns: {
           ...currentRecord.markdowns,
-          [destKey]: finalMarkdown,
+          [destKey]: step2Result.finalMarkdown,
         },
-        status: truncated ? 'parcial' : 'ok',
-        error: truncated ? 'La respuesta se cortó por límite de longitud.' : undefined,
+        status: step2Result.truncated ? 'parcial' : 'ok',
+        error: step2Result.truncated
+          ? 'La respuesta se cortó por límite de longitud.'
+          : undefined,
+        requestedModelId: step1RequestedModel,
+        usedModelId: finalUsedModel,
+        fallbackTriggered: finalFallback,
+        fallbackReason: finalFallbackReason,
         updatedAt: new Date().toISOString(),
       };
 
       await persistRecordSafely(updatedRecord);
       setActiveExtraction(updatedRecord);
       setActiveDestinationKey(destKey);
-      setTruncatedNotice(truncated);
+      setTruncatedNotice(step2Result.truncated);
       setStage('done');
 
       notify({
-        tone: truncated ? 'warning' : 'success',
-        title: truncated ? 'Generación parcial completada' : 'Branding extraído',
-        description: truncated
+        tone: step2Result.truncated
+          ? 'warning'
+          : finalFallback
+            ? 'warning'
+            : 'success',
+        title: step2Result.truncated
+          ? 'Generación parcial completada'
+          : finalFallback
+            ? `Branding extraído con ${getGeminiModelLabel(geminiModels, finalUsedModel)}`
+            : 'Branding extraído',
+        description: step2Result.truncated
           ? 'Puedes pulsar "Continuar generación" para completar el documento.'
-          : `Documento listo para ${destKey}.`,
+          : finalFallback
+            ? finalFallbackReason || `Documento listo para ${destKey}.`
+            : `Documento listo para ${destKey}.`,
       });
     } catch (err) {
       if (controller.signal.aborted) {
@@ -969,14 +1095,25 @@ export function BrandingView() {
       const rawMsg =
         err instanceof Error ? err.message : 'Ocurrió un error inesperado.';
       const friendly = formatErrorForUser(rawMsg);
+      const httpStatus = (err as { httpStatus?: number } | null)?.httpStatus;
+      const entry = await recordAppError({
+        module: 'Extractor de branding',
+        action: `Extraer branding (${SOURCE_LABELS[sourceType]})`,
+        error: err,
+        requestedModelId: selectedModelId,
+        usedModelId: activeUsedModel,
+        httpStatus,
+      });
+
+      const messageWithCode = `${friendly} (Código: ${entry.code})`;
       setStage('error');
-      setStageError(friendly);
+      setStageError(messageWithCode);
 
       if (currentRecord.extraction) {
         const failedRecord: SavedBrandingExtraction = {
           ...currentRecord,
           status: 'error',
-          error: friendly,
+          error: messageWithCode,
           updatedAt: new Date().toISOString(),
         };
         try {
@@ -1008,30 +1145,51 @@ export function BrandingView() {
     try {
       setStage('generating');
       const destKey = targetDests.join(' + ');
-      const { finalMarkdown, truncated } = await runStep2Stream({
+      const step2Result = await runStep2Stream({
         record: activeExtraction,
         targetDestinations: targetDests,
         partialMarkdown,
         signal: controller.signal,
       });
 
+      const finalUsedModel = step2Result.usedModelId || selectedModelId;
+      const fallbackTriggered =
+        Boolean(activeExtraction.fallbackTriggered) ||
+        Boolean(step2Result.fallbackTriggered);
+      const fallbackReason =
+        step2Result.fallbackReason || activeExtraction.fallbackReason;
+
       const updated: SavedBrandingExtraction = {
         ...activeExtraction,
         markdowns: {
           ...activeExtraction.markdowns,
-          [destKey]: finalMarkdown,
+          [destKey]: step2Result.finalMarkdown,
         },
-        status: truncated ? 'parcial' : 'ok',
-        error: truncated ? 'La respuesta se cortó por límite de salida.' : undefined,
+        status: step2Result.truncated ? 'parcial' : 'ok',
+        error: step2Result.truncated
+          ? 'La respuesta se cortó por límite de salida.'
+          : undefined,
+        requestedModelId: selectedModelId,
+        usedModelId: finalUsedModel,
+        fallbackTriggered,
+        fallbackReason,
         updatedAt: new Date().toISOString(),
       };
 
       await persistRecordSafely(updated);
       setActiveExtraction(updated);
       setActiveDestinationKey(destKey);
-      setTruncatedNotice(truncated);
+      setTruncatedNotice(step2Result.truncated);
       setReusingMode(false);
       setStage('done');
+
+      if (step2Result.fallbackTriggered) {
+        notify({
+          tone: 'warning',
+          title: `Destino generado con ${getGeminiModelLabel(geminiModels, finalUsedModel)}`,
+          description: step2Result.fallbackReason,
+        });
+      }
     } catch (err) {
       if (controller.signal.aborted) {
         setStage('idle');
@@ -1040,8 +1198,16 @@ export function BrandingView() {
       const friendly = formatErrorForUser(
         err instanceof Error ? err.message : 'No se pudo generar el documento.'
       );
+      const httpStatus = (err as { httpStatus?: number } | null)?.httpStatus;
+      const entry = await recordAppError({
+        module: 'Extractor de branding',
+        action: 'Generar branding para otro destino',
+        error: err,
+        requestedModelId: selectedModelId,
+        httpStatus,
+      });
       setStage('error');
-      setStageError(friendly);
+      setStageError(`${friendly} (Código: ${entry.code})`);
     } finally {
       abortControllerRef.current = null;
     }
@@ -1309,9 +1475,13 @@ export function BrandingView() {
                       type="button"
                       disabled={isRunning}
                       onClick={() => {
+                        if (opt.id === sourceType) return;
                         setSourceType(opt.id);
                         setSelectedFile(null);
                         setStageError(null);
+                        if (fileInputRef.current) {
+                          fileInputRef.current.value = '';
+                        }
                       }}
                       className={cn(
                         'text-left p-2.5 rounded-[6px] border transition-colors cursor-pointer disabled:opacity-50',
@@ -1394,7 +1564,10 @@ export function BrandingView() {
                           ? '.png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp'
                           : '.pdf,.png,.jpg,.jpeg,.webp,application/pdf,image/png,image/jpeg,image/webp'
                     }
-                    onChange={(e) => handleFileChosen(e.target.files?.[0] ?? null)}
+                    onChange={(e) => {
+                      handleFileChosen(e.target.files?.[0] ?? null);
+                      e.target.value = '';
+                    }}
                   />
                   <Upload className="w-5 h-5 mx-auto text-[var(--text-muted)] mb-1.5" />
                   {selectedFile ? (
@@ -1483,6 +1656,28 @@ export function BrandingView() {
                 placeholder="Proyecto"
                 disabled={isRunning}
               />
+            </div>
+
+            {/* Modelo disponible al momento de generar */}
+            <div>
+              <FieldLabel htmlFor="branding-form-model">
+                Modelo disponible (Google Gemini)
+              </FieldLabel>
+              <SelectInput
+                id="branding-form-model"
+                value={selectedModelId}
+                onChange={(e) => setSelectedModelId(e.target.value)}
+                disabled={isRunning}
+              >
+                {geminiModels.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.label} ({m.id})
+                  </option>
+                ))}
+              </SelectInput>
+              <p className="mt-1 text-[11px] text-[var(--text-muted)]">
+                Si un modelo está saturado o alcanza su límite temporal, el sistema cambia automáticamente a otro disponible.
+              </p>
             </div>
 
             {/* Acciones */}
@@ -1578,6 +1773,15 @@ export function BrandingView() {
                 {activeExtraction && (
                   <p className="text-xs text-[var(--text-muted)] mt-0.5 truncate">
                     {SOURCE_LABELS[activeExtraction.sourceType]} · {activeExtraction.sourceName}
+                    {activeExtraction.usedModelId && (
+                      <>
+                        {' · '}
+                        Generado con{' '}
+                        <strong className="text-[var(--text)] font-medium">
+                          {getGeminiModelLabel(geminiModels, activeExtraction.usedModelId)}
+                        </strong>
+                      </>
+                    )}
                   </p>
                 )}
               </div>
@@ -1676,6 +1880,22 @@ export function BrandingView() {
             </CardHeader>
 
             <CardBody className="space-y-4">
+              {activeExtraction?.fallbackTriggered && (
+                <AlertBanner
+                  tone="info"
+                  title={`Completado automáticamente con ${getGeminiModelLabel(
+                    geminiModels,
+                    activeExtraction.usedModelId || 'gemini-3.1-flash-lite'
+                  )}`}
+                >
+                  {activeExtraction.fallbackReason ||
+                    `El modelo solicitado (${getGeminiModelLabel(geminiModels, activeExtraction.requestedModelId)}) presentó saturación o falla temporal y el proceso continuó con ${getGeminiModelLabel(
+                      geminiModels,
+                      activeExtraction.usedModelId || 'gemini-3.1-flash-lite'
+                    )}.`}
+                </AlertBanner>
+              )}
+
               {/*Selector entre destinos ya generados para esta extracción*/}
               {activeDestKeys.length > 1 && (
                 <div className="flex items-center gap-1.5 flex-wrap pb-2 border-b border-[var(--border)]">
@@ -1730,6 +1950,23 @@ export function BrandingView() {
                         </button>
                       );
                     })}
+                  </div>
+                  <div>
+                    <FieldLabel htmlFor="branding-reuse-model">
+                      Modelo disponible para generar
+                    </FieldLabel>
+                    <SelectInput
+                      id="branding-reuse-model"
+                      value={selectedModelId}
+                      onChange={(e) => setSelectedModelId(e.target.value)}
+                      disabled={isRunning}
+                    >
+                      {geminiModels.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.label} ({m.id})
+                        </option>
+                      ))}
+                    </SelectInput>
                   </div>
                   <div className="flex items-center gap-2">
                     <Button

@@ -13,6 +13,7 @@ import {
   TextInput,
 } from '@/components/ui/FormControls';
 import { readDocumentFile, type ParsedDocumentPayload } from '@/lib/documents/file-reader';
+import { recordAppError } from '@/lib/errors/error-logger';
 import { getRepository } from '@/lib/repositories';
 import type { DocumentRecord, Project } from '@/lib/types/domain';
 import { cn, formatFileSize, generateId } from '@/lib/utils';
@@ -58,8 +59,17 @@ export function UploadDocumentView() {
       const msg =
         err instanceof Error ? err.message : 'No se pudo leer el archivo seleccionado.';
       setParsed(null);
-      setParseError(msg);
-      notify({ tone: 'error', title: msg });
+      const entry = await recordAppError({
+        module: 'Subir documento',
+        action: `Lectura de ${file.name}`,
+        error: err,
+      });
+      setParseError(`${msg} (Código: ${entry.code})`);
+      notify({
+        tone: 'error',
+        title: `No se pudo leer el archivo (${entry.code})`,
+        description: msg,
+      });
     } finally {
       setParsing(false);
     }
@@ -113,9 +123,14 @@ export function UploadDocumentView() {
       notify({ tone: 'success', title: 'Documento guardado en tu biblioteca' });
       navigate(`/documentos/${id}`);
     } catch (err) {
+      const entry = await recordAppError({
+        module: 'Subir documento',
+        action: 'Guardar documento en IndexedDB',
+        error: err,
+      });
       notify({
         tone: 'error',
-        title: 'No se pudo guardar el documento',
+        title: `No se pudo guardar el documento (${entry.code})`,
         description: err instanceof Error ? err.message : undefined,
       });
       setSaving(false);
@@ -126,7 +141,7 @@ export function UploadDocumentView() {
     <div>
       <PageHeader
         title="Subir documento"
-        subtitle="Admite archivos PDF con texto seleccionable, Markdown (.md) y texto plano (.txt)."
+        subtitle="Admite PDF con texto seleccionable, Word (.docx), ePub (.epub), Markdown (.md) y texto plano (.txt)."
         breadcrumbs={[
           { label: 'Inicio', href: '/' },
           { label: 'Biblioteca', href: '/biblioteca' },
@@ -163,8 +178,8 @@ export function UploadDocumentView() {
                 Arrastra y suelta tu archivo aquí
               </p>
               <p className="text-xs text-[var(--text-muted)] mt-1">
-                PDF con texto, Markdown (.md) o TXT. El procesamiento inicial ocurre en tu
-                navegador.
+                PDF con texto, Word (.docx), ePub (.epub), Markdown (.md) o TXT (.txt). El
+                procesamiento inicial ocurre en tu navegador.
               </p>
               <div className="mt-4">
                 <label className="inline-flex items-center gap-2 h-10 px-4 rounded-[6px] bg-[var(--primary)] text-[var(--primary-text)] hover:bg-[var(--primary-hover)] text-sm font-medium cursor-pointer">
@@ -172,7 +187,7 @@ export function UploadDocumentView() {
                   <span>{parsing ? 'Leyendo archivo...' : 'Elegir archivo'}</span>
                   <input
                     type="file"
-                    accept=".pdf,.txt,.md,.markdown,application/pdf,text/plain,text/markdown"
+                    accept=".pdf,.docx,.epub,.txt,.md,.markdown,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/epub+zip,text/plain,text/markdown"
                     onChange={handleFileChange}
                     disabled={parsing}
                     className="hidden"

@@ -186,6 +186,10 @@ export interface SavedBrandingExtraction {
   markdowns: Record<string, string>;
   status: 'ok' | 'error' | 'parcial';
   error?: string;
+  requestedModelId?: string;
+  usedModelId?: string;
+  fallbackTriggered?: boolean;
+  fallbackReason?: string;
   originalFile?: {
     name: string;
     mimeType: string;

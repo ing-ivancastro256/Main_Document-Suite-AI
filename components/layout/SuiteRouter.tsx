@@ -65,7 +65,9 @@ export function SuiteRouter() {
     if (pathname === '/configuracion') {
       const rawTab = params.get('tab');
       const initialTab =
-        rawTab === 'respaldo' || rawTab === 'preferencias' ? rawTab : 'proveedores';
+        rawTab === 'respaldo' || rawTab === 'preferencias' || rawTab === 'errores'
+          ? rawTab
+          : 'proveedores';
       return <SettingsView key={initialTab} initialTab={initialTab} />;
     }
     if (pathname === '/documentos/subir') {

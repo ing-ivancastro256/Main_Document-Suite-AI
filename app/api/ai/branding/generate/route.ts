@@ -23,7 +23,7 @@ export async function POST(req: NextRequest) {
       partialMarkdown?: string;
     };
 
-    const modelId = body.modelId?.trim() || 'gemini-4-neon';
+    const modelId = body.modelId?.trim() || 'gemini-3.1-flash-lite';
     const projectName = body.projectName?.trim() || 'Proyecto';
     const destinations = Array.isArray(body.destinations) ? body.destinations : [];
 
@@ -86,6 +86,10 @@ Continúa escribiendo EXACTAMENTE desde el punto donde se interrumpió, sin repe
             type: 'done',
             finishReason: result.finishReason,
             truncated: result.truncated,
+            requestedModelId: result.requestedModelId,
+            usedModelId: result.usedModelId,
+            fallbackTriggered: result.fallbackTriggered,
+            fallbackReason: result.fallbackReason,
           });
         } catch (err) {
           const message =

@@ -20,6 +20,11 @@ interface RawAnalysisJson {
   idioma?: string;
   tipo_documento?: string;
   tema_principal?: string;
+  resumen_general?: string;
+  metodo_mecanismo?: string;
+  cliente_ideal?: string;
+  indice_origen?: string;
+  indice_texto?: string;
   secciones?: RawSection[];
 }
 
@@ -33,6 +38,21 @@ const VALID_TYPES: SectionType[] = [
   'otro',
 ];
 
+function tryParseJsonCandidate(candidate: string): RawAnalysisJson | null {
+  try {
+    return JSON.parse(candidate) as RawAnalysisJson;
+  } catch {
+    const repaired = candidate
+      .replace(/,\s*([}\]])/g, '$1')
+      .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, '');
+    try {
+      return JSON.parse(repaired) as RawAnalysisJson;
+    } catch {
+      return null;
+    }
+  }
+}
+
 function extractJsonObject(raw: string): RawAnalysisJson {
   const cleaned = raw
     .trim()
@@ -41,16 +61,27 @@ function extractJsonObject(raw: string): RawAnalysisJson {
     .replace(/\s*```$/, '')
     .trim();
 
-  try {
-    return JSON.parse(cleaned) as RawAnalysisJson;
-  } catch {
-    const firstBrace = cleaned.indexOf('{');
-    const lastBrace = cleaned.lastIndexOf('}');
-    if (firstBrace >= 0 && lastBrace > firstBrace) {
-      return JSON.parse(cleaned.slice(firstBrace, lastBrace + 1)) as RawAnalysisJson;
-    }
-    throw new Error('La respuesta del modelo no devolvió un JSON de análisis válido.');
+  const direct = tryParseJsonCandidate(cleaned);
+  if (direct) return direct;
+
+  const firstBrace = cleaned.indexOf('{');
+  const lastBrace = cleaned.lastIndexOf('}');
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    const sliced = tryParseJsonCandidate(cleaned.slice(firstBrace, lastBrace + 1));
+    if (sliced) return sliced;
   }
+
+  if (cleaned.startsWith('<')) {
+    throw Object.assign(
+      new Error('El modelo o el servicio devolvió HTML en lugar de JSON válido durante el análisis.'),
+      { statusCode: 502 }
+    );
+  }
+
+  throw Object.assign(
+    new Error('La respuesta del modelo no devolvió un JSON de análisis válido.'),
+    { statusCode: 502 }
+  );
 }
 
 export async function POST(req: NextRequest) {
@@ -81,6 +112,8 @@ export async function POST(req: NextRequest) {
       providerId: body.providerId,
       modelId: body.modelId,
       apiKey: body.apiKey,
+      systemInstruction:
+        'Responde exclusivamente con un objeto JSON válido que cumpla el esquema solicitado. No incluyas HTML, etiquetas ni texto adicional.',
       prompt,
       jsonSchema:
         body.providerId === 'gemini'
@@ -92,6 +125,11 @@ export async function POST(req: NextRequest) {
                 idioma: { type: GeminiSchemaType.STRING },
                 tipo_documento: { type: GeminiSchemaType.STRING },
                 tema_principal: { type: GeminiSchemaType.STRING },
+                resumen_general: { type: GeminiSchemaType.STRING },
+                metodo_mecanismo: { type: GeminiSchemaType.STRING },
+                cliente_ideal: { type: GeminiSchemaType.STRING },
+                indice_origen: { type: GeminiSchemaType.STRING },
+                indice_texto: { type: GeminiSchemaType.STRING },
                 secciones: {
                   type: GeminiSchemaType.ARRAY,
                   items: {
@@ -112,6 +150,11 @@ export async function POST(req: NextRequest) {
                 'idioma',
                 'tipo_documento',
                 'tema_principal',
+                'resumen_general',
+                'metodo_mecanismo',
+                'cliente_ideal',
+                'indice_origen',
+                'indice_texto',
                 'secciones',
               ],
             }
@@ -166,6 +209,15 @@ export async function POST(req: NextRequest) {
       }
     }
 
+    const fallbackTocText = normalizedSections
+      .map((s, idx) => `${s.level > 1 ? '   ' : ''}${idx + 1}. ${s.title}`)
+      .join('\n');
+
+    const rawTocSource = (parsed.indice_origen ?? '').toLowerCase().trim();
+    const tocSource: 'original' | 'generado' =
+      rawTocSource === 'original' ? 'original' : 'generado';
+    const tableOfContentsText = parsed.indice_texto?.trim() || fallbackTocText;
+
     return NextResponse.json({
       analysis: {
         title: parsed.titulo?.trim() || 'Sin título',
@@ -173,14 +225,32 @@ export async function POST(req: NextRequest) {
         detectedLanguage: parsed.idioma?.trim() || 'Desconocido',
         documentType: parsed.tipo_documento?.trim() || 'Documento',
         mainTopic: parsed.tema_principal?.trim() || 'Sin descripción disponible.',
+        bookSummary: parsed.resumen_general?.trim() || undefined,
+        methodology: parsed.metodo_mecanismo?.trim() || undefined,
+        idealClient: parsed.cliente_ideal?.trim() || undefined,
+        tableOfContentsText,
+        tocSource,
       },
       sections: normalizedSections,
       tokensIn: response.tokensIn,
       tokensOut: response.tokensOut,
+      requestedModelId: response.requestedModelId,
+      usedModelId: response.usedModelId,
+      fallbackTriggered: response.fallbackTriggered,
+      fallbackReason: response.fallbackReason,
     });
   } catch (err) {
     const message =
       err instanceof Error ? err.message : 'Error al analizar el documento.';
-    return NextResponse.json({ error: message }, { status: 500 });
+    const explicitStatus = (err as { statusCode?: number } | null)?.statusCode;
+    const status =
+      explicitStatus && explicitStatus >= 400
+        ? explicitStatus
+        : message.includes('(503)')
+          ? 503
+          : message.includes('(429)')
+            ? 429
+            : 500;
+    return NextResponse.json({ error: message }, { status });
   }
 }

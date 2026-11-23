@@ -205,7 +205,7 @@ export function LibraryView({ initialProjectId = '' }: { initialProjectId?: stri
           }
           description={
             documents.length === 0
-              ? 'Sube un PDF con texto, un TXT o un Markdown para empezar a analizar y traducir.'
+              ? 'Sube un PDF con texto, Word (.docx), ePub, TXT o Markdown para empezar a analizar y traducir.'
               : 'Prueba limpiando la búsqueda o seleccionando otro proyecto.'
           }
           action={

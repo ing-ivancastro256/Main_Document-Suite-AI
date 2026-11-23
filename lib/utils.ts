@@ -94,3 +94,41 @@ export const SOURCE_LANGUAGES = [
   'Japonés',
   'Otro',
 ] as const;
+
+export async function parseJsonResponseSafely<T>(res: Response): Promise<T> {
+  const rawText = await res.text();
+  const trimmed = rawText.trim();
+
+  if (!trimmed) {
+    if (!res.ok) {
+      throw Object.assign(
+        new Error(`El servidor respondió vacío (HTTP ${res.status}).`),
+        { httpStatus: res.status }
+      );
+    }
+    return {} as T;
+  }
+
+  try {
+    return JSON.parse(trimmed) as T;
+  } catch {
+    if (trimmed.startsWith('<')) {
+      const isTimeoutOrGateway =
+        res.status === 502 ||
+        res.status === 503 ||
+        res.status === 504 ||
+        res.status === 500;
+      const msg = isTimeoutOrGateway
+        ? `El servidor tardó demasiado o estuvo saturado temporalmente (HTTP ${res.status}) al procesar la solicitud. Vuelve a intentarlo en unos segundos.`
+        : `El servidor devolvió una respuesta HTML inesperada (HTTP ${res.status}) en lugar de JSON.`;
+      throw Object.assign(new Error(msg), {
+        httpStatus: res.status || 502,
+        isHtmlResponse: true,
+      });
+    }
+    throw Object.assign(
+      new Error(`La respuesta del servidor no tiene formato JSON válido (HTTP ${res.status}).`),
+      { httpStatus: res.status }
+    );
+  }
+}

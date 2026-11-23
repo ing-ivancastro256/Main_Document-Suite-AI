@@ -1,4 +1,4 @@
-export type FileFormat = 'pdf' | 'txt' | 'md';
+export type FileFormat = 'pdf' | 'txt' | 'md' | 'docx' | 'epub';
 
 export type DocumentStatus =
   | 'uploaded'
@@ -49,6 +49,8 @@ export interface Project {
   id: string;
   name: string;
   description: string;
+  category?: string;
+  tags?: string[];
   createdAt: string;
   updatedAt: string;
 }
@@ -127,9 +129,17 @@ export interface DocumentAnalysis {
   detectedLanguage: string;
   documentType: string;
   mainTopic: string;
+  bookSummary?: string;
+  methodology?: string;
+  idealClient?: string;
+  tableOfContentsText?: string;
+  tocSource?: 'original' | 'generado';
   analyzedAt: string;
   providerId: ProviderId;
   modelId: string;
+  requestedModelId?: string;
+  fallbackTriggered?: boolean;
+  fallbackReason?: string;
   tokensUsed: number;
   costUsd: number;
 }
@@ -148,6 +158,9 @@ export interface TranslationJob {
   targetLanguage: string;
   providerId: ProviderId;
   modelId: string;
+  requestedModelId?: string;
+  fallbackTriggered?: boolean;
+  fallbackReason?: string;
   glossaryId?: string;
   maxCostUsd?: number;
   status: TranslationJobStatus;
@@ -199,6 +212,9 @@ export interface TranslationVersion {
   targetLanguage: string;
   providerId: ProviderId;
   modelId: string;
+  requestedModelId?: string;
+  fallbackTriggered?: boolean;
+  fallbackReason?: string;
   glossaryId?: string;
   paragraphs: TranslationVersionParagraph[];
   costUsd: number;
@@ -248,6 +264,19 @@ export interface UIPreferences {
   lastBackupAt?: string;
 }
 
+export interface ErrorLogEntry {
+  id: string;
+  code: string;
+  module: string;
+  action: string;
+  summary: string;
+  detail: string;
+  requestedModelId?: string;
+  usedModelId?: string;
+  httpStatus?: number;
+  createdAt: string;
+}
+
 export interface BackupFile {
   schemaVersion: number;
   exportedAt: string;
@@ -265,5 +294,6 @@ export interface BackupFile {
     aiProviders: AIProviderConfig[];
     activityLogs: ActivityLog[];
     utilityResults: UtilityResult[];
+    errorLogs?: ErrorLogEntry[];
   };
 }

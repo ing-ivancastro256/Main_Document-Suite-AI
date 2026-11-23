@@ -4,13 +4,17 @@ import * as React from 'react';
 import { AppLink } from '@/components/ui/AppLink';
 import {
   AlertTriangle,
+  BookOpen,
   CheckCircle2,
+  CheckSquare,
+  FileText,
   GitCompare,
   Pause,
   Play,
   RotateCcw,
   Save,
   Sparkles,
+  Square,
   Wand2,
 } from 'lucide-react';
 import { useApp } from '@/components/providers/AppProviders';
@@ -25,6 +29,7 @@ import {
   TextInput,
 } from '@/components/ui/FormControls';
 import { StatusBadge, type StatusTone } from '@/components/ui/StatusBadge';
+import { recordAppError } from '@/lib/errors/error-logger';
 import { getRepository } from '@/lib/repositories';
 import {
   computeCostUsd,
@@ -51,6 +56,7 @@ import {
   formatNumber,
   formatUsd,
   generateId,
+  parseJsonResponseSafely,
   TARGET_LANGUAGES,
 } from '@/lib/utils';
 
@@ -72,6 +78,20 @@ interface CorrectionState {
   selectedFragment: string;
   sourceParagraph: string;
   draftTranslation: string;
+}
+
+type TranslationMode = 'chapters' | 'pages';
+
+function resolveModelLabel(
+  providers: AIProviderConfig[],
+  providerId: ProviderId,
+  modelId: string
+): string {
+  return (
+    providers
+      .find((p) => p.id === providerId)
+      ?.models.find((m) => m.id === modelId)?.label ?? modelId
+  );
 }
 
 export function TranslateTab({
@@ -162,6 +182,14 @@ export function TranslateTab({
   const stopRequestedRef = React.useRef(false);
   const [confirmRestartOpen, setConfirmRestartOpen] = React.useState(false);
 
+  // Translation mode: chapter-by-chapter (default) vs optional page-range mode
+  const [translationMode, setTranslationMode] =
+    React.useState<TranslationMode>('chapters');
+  const [pageFrom, setPageFrom] = React.useState<number>(1);
+  const [pageTo, setPageTo] = React.useState<number>(() =>
+    Math.max(1, docRecord.pageCount)
+  );
+
   // Manual correction popover state
   const [correction, setCorrection] = React.useState<CorrectionState | null>(null);
   const [retranslatingParagraph, setRetranslatingParagraph] = React.useState(false);
@@ -215,6 +243,9 @@ export function TranslateTab({
       targetLanguage: job.targetLanguage,
       providerId: job.providerId,
       modelId: job.modelId,
+      requestedModelId: job.requestedModelId,
+      fallbackTriggered: job.fallbackTriggered,
+      fallbackReason: job.fallbackReason,
       glossaryId: job.glossaryId,
       paragraphs,
       costUsd: versionCost,
@@ -246,6 +277,7 @@ export function TranslateTab({
       targetLanguage,
       providerId: activeProvider.id,
       modelId: effectiveModelId,
+      requestedModelId: jobToRun.requestedModelId ?? effectiveModelId,
       glossaryId: selectedGlossaryId || undefined,
       maxCostUsd: Math.max(0, Number(maxCostUsd) || 0),
       lastError: undefined,
@@ -262,6 +294,8 @@ export function TranslateTab({
 
     let workingBlocks = [...initialBlocks].sort((a, b) => a.blockIndex - b.blockIndex);
     const cap = workingJob.maxCostUsd ?? 0;
+    let currentRunModelId = effectiveModelId;
+    let fallbackNotifiedInRun = Boolean(workingJob.fallbackTriggered);
 
     try {
       for (let i = 0; i < workingBlocks.length; i += 1) {
@@ -319,7 +353,7 @@ export function TranslateTab({
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             providerId: activeProvider.id,
-            modelId: effectiveModelId,
+            modelId: currentRunModelId,
             apiKey: activeProvider.apiKey,
             targetLanguage: workingJob.targetLanguage,
             paragraphs: blk.sourceParagraphs,
@@ -328,13 +362,17 @@ export function TranslateTab({
           }),
         });
 
-        const data = (await res.json()) as {
+        const data = await parseJsonResponseSafely<{
           error?: string;
           translatedParagraphs?: string[];
           tokensIn?: number;
           tokensOut?: number;
           warning?: boolean;
-        };
+          requestedModelId?: string;
+          usedModelId?: string;
+          fallbackTriggered?: boolean;
+          fallbackReason?: string;
+        }>(res);
 
         if (!res.ok || !data.translatedParagraphs) {
           const errorMsg = data.error || 'Error al traducir el bloque.';
@@ -356,12 +394,35 @@ export function TranslateTab({
           };
           await repo.saveTranslationJob(workingJob);
           await onUpdated();
-          throw new Error(errorMsg);
+          throw Object.assign(new Error(errorMsg), { httpStatus: res.status });
         }
+
+        if (data.fallbackTriggered && data.usedModelId) {
+          currentRunModelId = data.usedModelId;
+          if (!fallbackNotifiedInRun) {
+            fallbackNotifiedInRun = true;
+            const fallbackLabel = resolveModelLabel(
+              providers,
+              activeProvider.id,
+              data.usedModelId
+            );
+            notify({
+              tone: 'warning',
+              title: `Respaldo automático: ${fallbackLabel}`,
+              description:
+                data.fallbackReason ||
+                `La traducción continuará automáticamente con ${fallbackLabel}.`,
+            });
+          }
+        }
+
+        const effectiveRate =
+          activeProvider.models.find((m) => m.id === (data.usedModelId || currentRunModelId)) ??
+          modelRate;
 
         const tokensIn = data.tokensIn ?? 0;
         const tokensOut = data.tokensOut ?? 0;
-        const blockCost = computeCostUsd(tokensIn, tokensOut, modelRate);
+        const blockCost = computeCostUsd(tokensIn, tokensOut, effectiveRate);
         const inconsistentTerms = findInconsistentGlossaryTerms(
           blk.sourceParagraphs,
           data.translatedParagraphs,
@@ -393,6 +454,11 @@ export function TranslateTab({
 
         workingJob = {
           ...workingJob,
+          modelId: data.usedModelId || currentRunModelId,
+          fallbackTriggered: Boolean(
+            workingJob.fallbackTriggered || data.fallbackTriggered
+          ),
+          fallbackReason: data.fallbackReason || workingJob.fallbackReason,
           completedBlocks: completedCount,
           totalTokensIn: workingJob.totalTokensIn + tokensIn,
           totalTokensOut: workingJob.totalTokensOut + tokensOut,
@@ -452,9 +518,18 @@ export function TranslateTab({
         description: `Se tradujeron ${workingJob.completedBlocks} bloques (${formatUsd(workingJob.actualCostUsd)}).`,
       });
     } catch (err) {
+      const httpStatus = (err as { httpStatus?: number } | null)?.httpStatus;
+      const entry = await recordAppError({
+        module: 'Traducción',
+        action: `Traducir "${docRecord.title}"`,
+        error: err,
+        requestedModelId: workingJob.requestedModelId ?? effectiveModelId,
+        usedModelId: currentRunModelId,
+        httpStatus,
+      });
       notify({
         tone: 'error',
-        title: 'Traducción interrumpida',
+        title: `Traducción interrumpida (${entry.code})`,
         description: err instanceof Error ? err.message : undefined,
       });
     } finally {
@@ -462,18 +537,243 @@ export function TranslateTab({
     }
   };
 
-  const handleStartFresh = async () => {
-    setConfirmRestartOpen(false);
+  const toggleChapterSelected = async (sec: DocumentSection) => {
+    await getRepository().updateSection({
+      ...sec,
+      selectedForTranslation: !sec.selectedForTranslation,
+    });
+    await onUpdated();
+  };
+
+  const selectChaptersOnly = async () => {
+    const repo = getRepository();
+    const updated = sections.map((s) => ({
+      ...s,
+      selectedForTranslation:
+        s.type === 'capitulo' || s.type === 'anexo' || s.type === 'otro',
+    }));
+    await repo.saveSections(updated);
+    await onUpdated();
+  };
+
+  const selectAllChapters = async (selected: boolean) => {
+    const repo = getRepository();
+    const updated = sections.map((s) => ({
+      ...s,
+      selectedForTranslation: selected,
+    }));
+    await repo.saveSections(updated);
+    await onUpdated();
+  };
+
+  const handleTranslateSingleChapter = async (sec: DocumentSection) => {
     if (!activeProvider || !effectiveModelId) {
       notify({ tone: 'error', title: 'Configura un proveedor activo primero.' });
       return;
     }
 
-    const selectedSections = sections.filter((s) => s.selectedForTranslation);
+    const rawText = getFullSectionText(docRecord.pages, sec);
+    const paragraphs = splitIntoParagraphs(rawText);
+    const grouped = groupParagraphsIntoBlocks(paragraphs, 3500);
+    if (grouped.length === 0) {
+      notify({
+        tone: 'warning',
+        title: `El capítulo "${sec.title}" no contiene párrafos traducibles.`,
+      });
+      return;
+    }
+
+    const repo = getRepository();
+    const now = new Date().toISOString();
+    const jobId = activeJob?.id ?? generateId();
+
+    const preservedOtherBlocks = blocks
+      .filter((b) => b.sectionId !== sec.id)
+      .sort((a, b) => a.blockIndex - b.blockIndex);
+
+    const chapterPendingBlocks: TranslationBlock[] = grouped.map((grp, idx) => ({
+      id: generateId(),
+      jobId,
+      documentId: docRecord.id,
+      sectionId: sec.id,
+      blockIndex: idx,
+      sourceParagraphs: grp,
+      translatedParagraphs: grp.map(() => ''),
+      status: 'pending',
+      tokensIn: 0,
+      tokensOut: 0,
+      costUsd: 0,
+      updatedAt: now,
+    }));
+
+    const combinedBlocks = [...preservedOtherBlocks, ...chapterPendingBlocks].map(
+      (b, idx) => ({ ...b, jobId, blockIndex: idx })
+    );
+
+    const completedCount = combinedBlocks.filter(
+      (b) => b.status === 'completed'
+    ).length;
+
+    const jobRecord: TranslationJob = {
+      id: jobId,
+      documentId: docRecord.id,
+      targetLanguage,
+      providerId: activeProvider.id,
+      modelId: effectiveModelId,
+      requestedModelId: activeJob?.requestedModelId ?? effectiveModelId,
+      fallbackTriggered: activeJob?.fallbackTriggered,
+      fallbackReason: activeJob?.fallbackReason,
+      glossaryId: selectedGlossaryId || undefined,
+      maxCostUsd: Math.max(0, Number(maxCostUsd) || 0),
+      status: 'idle',
+      totalBlocks: combinedBlocks.length,
+      completedBlocks: completedCount,
+      totalTokensIn: activeJob?.totalTokensIn ?? 0,
+      totalTokensOut: activeJob?.totalTokensOut ?? 0,
+      actualCostUsd: activeJob?.actualCostUsd ?? 0,
+      estimatedCostUsd: estimate.estimatedCostUsd,
+      startedAt: activeJob?.startedAt ?? now,
+      updatedAt: now,
+    };
+
+    if (!sec.selectedForTranslation || sec.isTranslated) {
+      await repo.updateSection({
+        ...sec,
+        selectedForTranslation: true,
+        isTranslated: false,
+      });
+    }
+
+    await repo.deleteTranslationDataByDocument(docRecord.id);
+    await repo.saveTranslationJob(jobRecord);
+    await repo.saveTranslationBlocks(combinedBlocks);
+    await onUpdated();
+    await executeJobBlocks(jobRecord, combinedBlocks);
+  };
+
+  const handleStartByPages = async () => {
+    if (!activeProvider || !effectiveModelId) {
+      notify({ tone: 'error', title: 'Configura un proveedor activo primero.' });
+      return;
+    }
+
+    const startP = Math.max(1, Math.min(docRecord.pageCount, pageFrom));
+    const endP = Math.max(startP, Math.min(docRecord.pageCount, pageTo));
+    const targetPages = docRecord.pages.filter(
+      (p) => p.pageNumber >= startP && p.pageNumber <= endP
+    );
+
+    const repo = getRepository();
+    const now = new Date().toISOString();
+
+    let workingSections = [...sections];
+    if (workingSections.length === 0) {
+      const pageSections: DocumentSection[] = targetPages.map((p, idx) => {
+        const words = p.text ? p.text.split(/\s+/).filter(Boolean).length : 0;
+        return {
+          id: generateId(),
+          documentId: docRecord.id,
+          order: idx + 1,
+          title: `Página ${p.pageNumber}`,
+          startPage: p.pageNumber,
+          endPage: p.pageNumber,
+          level: 1,
+          type: 'otro',
+          selectedForTranslation: true,
+          isTranslated: false,
+          wordCount: words,
+        };
+      });
+      await repo.saveSections(pageSections);
+      workingSections = pageSections;
+    }
+
+    await repo.deleteTranslationDataByDocument(docRecord.id);
+
+    const jobId = generateId();
+    const pendingBlocks: TranslationBlock[] = [];
+    let globalIndex = 0;
+
+    for (const page of targetPages) {
+      const matchingSection =
+        workingSections.find(
+          (s) =>
+            page.pageNumber >= s.startPage && page.pageNumber <= s.endPage
+        ) ?? workingSections[0];
+      if (!matchingSection) continue;
+      const paragraphs = splitIntoParagraphs(page.text);
+      const grouped = groupParagraphsIntoBlocks(paragraphs, 3500);
+      for (const grp of grouped) {
+        pendingBlocks.push({
+          id: generateId(),
+          jobId,
+          documentId: docRecord.id,
+          sectionId: matchingSection.id,
+          blockIndex: globalIndex,
+          sourceParagraphs: grp,
+          translatedParagraphs: grp.map(() => ''),
+          status: 'pending',
+          tokensIn: 0,
+          tokensOut: 0,
+          costUsd: 0,
+          updatedAt: now,
+        });
+        globalIndex += 1;
+      }
+    }
+
+    if (pendingBlocks.length === 0) {
+      notify({
+        tone: 'warning',
+        title: 'Las páginas seleccionadas no contienen texto traducible.',
+      });
+      return;
+    }
+
+    const newJob: TranslationJob = {
+      id: jobId,
+      documentId: docRecord.id,
+      targetLanguage,
+      providerId: activeProvider.id,
+      modelId: effectiveModelId,
+      glossaryId: selectedGlossaryId || undefined,
+      maxCostUsd: Math.max(0, Number(maxCostUsd) || 0),
+      status: 'idle',
+      totalBlocks: pendingBlocks.length,
+      completedBlocks: 0,
+      totalTokensIn: 0,
+      totalTokensOut: 0,
+      actualCostUsd: 0,
+      estimatedCostUsd: estimate.estimatedCostUsd,
+      startedAt: now,
+      updatedAt: now,
+    };
+
+    await repo.saveTranslationJob(newJob);
+    await repo.saveTranslationBlocks(pendingBlocks);
+    await onUpdated();
+    await executeJobBlocks(newJob, pendingBlocks);
+  };
+
+  const handleStartFresh = async () => {
+    setConfirmRestartOpen(false);
+    if (translationMode === 'pages') {
+      await handleStartByPages();
+      return;
+    }
+
+    if (!activeProvider || !effectiveModelId) {
+      notify({ tone: 'error', title: 'Configura un proveedor activo primero.' });
+      return;
+    }
+
+    const selectedSections = sections
+      .filter((s) => s.selectedForTranslation)
+      .sort((a, b) => a.order - b.order);
     if (selectedSections.length === 0) {
       notify({
         tone: 'warning',
-        title: 'Selecciona al menos una sección en la pestaña Análisis.',
+        title: 'Selecciona al menos un capítulo para traducir.',
       });
       return;
     }
@@ -515,7 +815,7 @@ export function TranslateTab({
     if (pendingBlocks.length === 0) {
       notify({
         tone: 'warning',
-        title: 'Las secciones seleccionadas no contienen párrafos traducibles.',
+        title: 'Los capítulos seleccionados no contienen párrafos traducibles.',
       });
       return;
     }
@@ -603,10 +903,10 @@ export function TranslateTab({
           glossaryTerms: matchingTerms,
         }),
       });
-      const data = (await res.json()) as {
+      const data = await parseJsonResponseSafely<{
         error?: string;
         translatedParagraphs?: string[];
-      };
+      }>(res);
       if (!res.ok || !data.translatedParagraphs?.[0]) {
         throw new Error(data.error || 'No se pudo re-traducir el párrafo.');
       }
@@ -617,9 +917,15 @@ export function TranslateTab({
       );
       notify({ tone: 'success', title: 'Nueva propuesta generada con IA' });
     } catch (err) {
+      const entry = await recordAppError({
+        module: 'Traducción',
+        action: 'Re-traducir párrafo con IA',
+        error: err,
+        requestedModelId: effectiveModelId,
+      });
       notify({
         tone: 'error',
-        title: 'Error al re-traducir',
+        title: `Error al re-traducir (${entry.code})`,
         description: err instanceof Error ? err.message : undefined,
       });
     } finally {
@@ -690,14 +996,43 @@ export function TranslateTab({
         <CardHeader className="flex-wrap">
           <div>
             <h2 className="text-base font-medium text-[var(--text)]">
-              Configuración de traducción por bloques
+              Configuración de traducción por capítulos
             </h2>
             <p className="text-xs text-[var(--text-muted)] mt-0.5">
-              Se guarda automáticamente cada bloque completado para permitir pausa y
-              reanudación segura.
+              Traduce capítulo por capítulo según el índice del documento (o por rango de páginas opcional).
             </p>
           </div>
-          {jobMeta && <StatusBadge tone={jobMeta.tone} label={jobMeta.label} />}
+          <div className="flex items-center gap-2 flex-wrap">
+            <div className="inline-flex rounded-[6px] border border-[var(--border)] p-0.5 bg-[var(--surface-secondary)]">
+              <button
+                type="button"
+                disabled={running}
+                onClick={() => setTranslationMode('chapters')}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[4px] text-xs font-medium cursor-pointer disabled:opacity-50 ${
+                  translationMode === 'chapters'
+                    ? 'bg-[var(--surface)] text-[var(--text)] shadow-xs'
+                    : 'text-[var(--text-muted)] hover:text-[var(--text)]'
+                }`}
+              >
+                <BookOpen className="w-3.5 h-3.5" />
+                <span>Por capítulos</span>
+              </button>
+              <button
+                type="button"
+                disabled={running}
+                onClick={() => setTranslationMode('pages')}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[4px] text-xs font-medium cursor-pointer disabled:opacity-50 ${
+                  translationMode === 'pages'
+                    ? 'bg-[var(--surface)] text-[var(--text)] shadow-xs'
+                    : 'text-[var(--text-muted)] hover:text-[var(--text)]'
+                }`}
+              >
+                <FileText className="w-3.5 h-3.5" />
+                <span>Por páginas (opcional)</span>
+              </button>
+            </div>
+            {jobMeta && <StatusBadge tone={jobMeta.tone} label={jobMeta.label} />}
+          </div>
         </CardHeader>
         <CardBody className="space-y-4">
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -764,6 +1099,39 @@ export function TranslateTab({
             </div>
           </div>
 
+          {translationMode === 'pages' && (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 p-3 rounded-[6px] bg-[var(--surface-secondary)] border border-[var(--border)]">
+              <div>
+                <FieldLabel htmlFor="tr-page-from">Desde página</FieldLabel>
+                <TextInput
+                  id="tr-page-from"
+                  type="number"
+                  min={1}
+                  max={docRecord.pageCount}
+                  value={pageFrom}
+                  onChange={(e) => setPageFrom(Math.max(1, Number(e.target.value) || 1))}
+                  disabled={running}
+                  className="tabular-nums"
+                />
+              </div>
+              <div>
+                <FieldLabel htmlFor="tr-page-to">Hasta página (máx. {docRecord.pageCount})</FieldLabel>
+                <TextInput
+                  id="tr-page-to"
+                  type="number"
+                  min={1}
+                  max={docRecord.pageCount}
+                  value={pageTo}
+                  onChange={(e) =>
+                    setPageTo(Math.min(docRecord.pageCount, Math.max(1, Number(e.target.value) || 1)))
+                  }
+                  disabled={running}
+                  className="tabular-nums"
+                />
+              </div>
+            </div>
+          )}
+
           <div className="grid grid-cols-1 sm:grid-cols-4 gap-4 pt-2 border-t border-[var(--border)] items-end">
             <div>
               <FieldLabel htmlFor="tr-cap">Tope de costo (USD, 0 = sin límite)</FieldLabel>
@@ -782,9 +1150,26 @@ export function TranslateTab({
             <div className="sm:col-span-3 flex flex-wrap items-center justify-between gap-4 p-3 rounded-[6px] bg-[var(--surface-secondary)] border border-[var(--border)] text-xs">
               <div className="space-y-0.5 tabular-nums">
                 <p className="text-[var(--text-muted)]">
-                  Estimación: <strong className="text-[var(--text)]">{estimate.selectedSectionsCount}</strong> secciones ·{' '}
-                  <strong className="text-[var(--text)]">{estimate.estimatedBlocks}</strong> bloques · ~
-                  {formatNumber(estimate.estimatedTokensIn + estimate.estimatedTokensOut)} tokens
+                  {translationMode === 'chapters' ? (
+                    <>
+                      Capítulos seleccionados:{' '}
+                      <strong className="text-[var(--text)]">
+                        {estimate.selectedSectionsCount}
+                      </strong>{' '}
+                      · <strong className="text-[var(--text)]">{estimate.estimatedBlocks}</strong>{' '}
+                      bloques · ~
+                      {formatNumber(estimate.estimatedTokensIn + estimate.estimatedTokensOut)}{' '}
+                      tokens
+                    </>
+                  ) : (
+                    <>
+                      Modo por páginas: rango{' '}
+                      <strong className="text-[var(--text)]">
+                        {pageFrom}–{Math.max(pageFrom, pageTo)}
+                      </strong>{' '}
+                      de {docRecord.pageCount} páginas
+                    </>
+                  )}
                 </p>
                 <p className="text-[var(--text-muted)]">
                   Costo estimado:{' '}
@@ -827,17 +1212,28 @@ export function TranslateTab({
                           void handleStartFresh();
                         }
                       }}
-                      disabled={estimate.selectedSectionsCount === 0}
+                      disabled={
+                        translationMode === 'chapters' &&
+                        estimate.selectedSectionsCount === 0
+                      }
                     >
                       {activeJob ? (
                         <>
                           <RotateCcw className="w-4 h-4" />
-                          <span>Nueva traducción</span>
+                          <span>
+                            {translationMode === 'pages'
+                              ? 'Traducir rango de páginas'
+                              : 'Traducir capítulos seleccionados'}
+                          </span>
                         </>
                       ) : (
                         <>
                           <Sparkles className="w-4 h-4" />
-                          <span>Iniciar traducción</span>
+                          <span>
+                            {translationMode === 'pages'
+                              ? 'Iniciar por páginas'
+                              : 'Traducir por capítulos'}
+                          </span>
                         </>
                       )}
                     </Button>
@@ -853,10 +1249,14 @@ export function TranslateTab({
           </div>
 
           {activeJob && (
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between text-xs text-[var(--text-muted)] tabular-nums">
+            <div className="space-y-2">
+              <div className="flex items-center justify-between text-xs text-[var(--text-muted)] tabular-nums flex-wrap gap-2">
                 <span>
-                  Progreso: {completedBlocksCount} de {activeJob.totalBlocks} bloques ({progressPct}%)
+                  Progreso: {completedBlocksCount} de {activeJob.totalBlocks} bloques ({progressPct}%) ·{' '}
+                  Modelo usado:{' '}
+                  <strong className="text-[var(--text)]">
+                    {resolveModelLabel(providers, activeJob.providerId, activeJob.modelId)}
+                  </strong>
                 </span>
                 <span>
                   Tokens: {formatNumber(activeJob.totalTokensIn)} entrada /{' '}
@@ -869,6 +1269,23 @@ export function TranslateTab({
                   style={{ width: `${progressPct}%` }}
                 />
               </div>
+              {activeJob.fallbackTriggered && (
+                <AlertBanner
+                  tone="info"
+                  title={`Traducción completada con ${resolveModelLabel(
+                    providers,
+                    activeJob.providerId,
+                    activeJob.modelId
+                  )}`}
+                >
+                  {activeJob.fallbackReason ||
+                    `Se cambió automáticamente a ${resolveModelLabel(
+                      providers,
+                      activeJob.providerId,
+                      activeJob.modelId
+                    )} por disponibilidad del modelo elegido.`}
+                </AlertBanner>
+              )}
               {activeJob.lastError && (
                 <AlertBanner tone="error" title="Último error registrado">
                   {activeJob.lastError}
@@ -878,6 +1295,142 @@ export function TranslateTab({
           )}
         </CardBody>
       </Card>
+
+      {/* Chapter-by-Chapter Selector Card (Default Mode) */}
+      {translationMode === 'chapters' && (
+        <Card>
+          <CardHeader className="flex-wrap">
+            <div>
+              <h3 className="text-base font-medium text-[var(--text)]">
+                Capítulos del índice ({sections.length})
+              </h3>
+              <p className="text-xs text-[var(--text-muted)] mt-0.5">
+                Elige capítulos para traducir en lote o pulsa &ldquo;Traducir capítulo&rdquo; en
+                uno individual sin perder los demás capítulos ya traducidos.
+              </p>
+            </div>
+            {sections.length > 0 && (
+              <div className="flex items-center gap-2 flex-wrap">
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  disabled={running}
+                  onClick={() => void selectChaptersOnly()}
+                >
+                  Solo capítulos y anexos
+                </Button>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  disabled={running}
+                  onClick={() => void selectAllChapters(true)}
+                >
+                  <CheckSquare className="w-3.5 h-3.5" />
+                  <span>Todos</span>
+                </Button>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  disabled={running}
+                  onClick={() => void selectAllChapters(false)}
+                >
+                  <Square className="w-3.5 h-3.5" />
+                  <span>Ninguno</span>
+                </Button>
+              </div>
+            )}
+          </CardHeader>
+          <CardBody className="p-0">
+            {sections.length === 0 ? (
+              <div className="p-6 text-center space-y-2">
+                <p className="text-sm text-[var(--text-muted)]">
+                  Aún no hay capítulos analizados para este documento. Ejecuta{' '}
+                  <strong>Analizar estructura</strong> en la pestaña{' '}
+                  <strong>1. Análisis</strong> o usa el modo opcional{' '}
+                  <strong>Por páginas</strong>.
+                </p>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => setTranslationMode('pages')}
+                >
+                  Cambiar a modo Por páginas
+                </Button>
+              </div>
+            ) : (
+              <div className="divide-y divide-[var(--border)]">
+                {sections
+                  .slice()
+                  .sort((a, b) => a.order - b.order)
+                  .map((sec) => {
+                    const secBlocks = blocks.filter((b) => b.sectionId === sec.id);
+                    const secCompletedCount = secBlocks.filter(
+                      (b) => b.status === 'completed'
+                    ).length;
+                    const secDone =
+                      (secBlocks.length > 0 &&
+                        secCompletedCount === secBlocks.length) ||
+                      sec.isTranslated;
+                    return (
+                      <div
+                        key={sec.id}
+                        className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 hover:bg-[var(--surface-secondary)]/60 transition-colors"
+                      >
+                        <div className="flex items-start gap-3 min-w-0">
+                          <input
+                            type="checkbox"
+                            checked={sec.selectedForTranslation}
+                            disabled={running}
+                            onChange={() => void toggleChapterSelected(sec)}
+                            aria-label={`Seleccionar capítulo ${sec.title}`}
+                            className="mt-1 rounded border-[var(--border)] cursor-pointer"
+                          />
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className="text-xs font-mono-code text-[var(--text-muted)] tabular-nums">
+                                #{sec.order}
+                              </span>
+                              <span className="text-sm font-medium text-[var(--text)] truncate">
+                                {sec.title}
+                              </span>
+                              {secDone ? (
+                                <StatusBadge tone="success" label="Traducido" />
+                              ) : secCompletedCount > 0 ? (
+                                <StatusBadge
+                                  tone="warning"
+                                  label={`${secCompletedCount}/${secBlocks.length} bloques`}
+                                />
+                              ) : (
+                                <StatusBadge tone="neutral" label="Pendiente" />
+                              )}
+                            </div>
+                            <p className="text-xs text-[var(--text-muted)] mt-0.5 tabular-nums">
+                              ~{formatNumber(sec.wordCount)} palabras · Referencia págs.{' '}
+                              {sec.startPage}–{sec.endPage}
+                            </p>
+                          </div>
+                        </div>
+
+                        <Button
+                          size="sm"
+                          variant={secDone ? 'secondary' : 'primary'}
+                          disabled={running}
+                          onClick={() => void handleTranslateSingleChapter(sec)}
+                          className="shrink-0"
+                        >
+                          <Sparkles className="w-3.5 h-3.5" />
+                          <span>
+                            {secDone ? 'Re-traducir capítulo' : 'Traducir capítulo'}
+                          </span>
+                        </Button>
+                      </div>
+                    );
+                  })}
+              </div>
+            )}
+          </CardBody>
+        </Card>
+      )}
 
       {/* Manual Correction Popover / Drawer Card */}
       {correction && (

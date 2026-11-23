@@ -1,3 +1,4 @@
+import JSZip from 'jszip';
 import type { DocumentPage, FileFormat, PageTextSpan } from '@/lib/types/domain';
 
 export interface ParsedDocumentPayload {
@@ -318,11 +319,303 @@ async function readPdfFile(file: File): Promise<ParsedDocumentPayload> {
   };
 }
 
+function parseXmlDocument(xmlText: string): Document {
+  if (typeof DOMParser === 'undefined') {
+    throw new Error('El analizador XML del navegador no está disponible en este entorno.');
+  }
+  return new DOMParser().parseFromString(xmlText, 'application/xml');
+}
+
+function getElementsByLocalName(root: Document | Element, localName: string): Element[] {
+  const all = root.getElementsByTagName('*');
+  const out: Element[] = [];
+  for (let i = 0; i < all.length; i += 1) {
+    const el = all[i];
+    if (el.localName === localName || el.tagName.split(':').pop() === localName) {
+      out.push(el);
+    }
+  }
+  return out;
+}
+
+function resolveZipRelativePath(baseFilePath: string, relativeHref: string): string {
+  const cleanHref = decodeURIComponent(relativeHref.split('#')[0].split('?')[0]).replace(/^\/+/, '');
+  const baseDir = baseFilePath.includes('/')
+    ? baseFilePath.slice(0, baseFilePath.lastIndexOf('/') + 1)
+    : '';
+  const combined = `${baseDir}${cleanHref}`;
+  const segments: string[] = [];
+  for (const part of combined.split('/')) {
+    if (!part || part === '.') continue;
+    if (part === '..') {
+      segments.pop();
+    } else {
+      segments.push(part);
+    }
+  }
+  return segments.join('/');
+}
+
+function extractTextFromHtmlString(html: string): string {
+  if (typeof DOMParser === 'undefined') {
+    return html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+  }
+  const doc = new DOMParser().parseFromString(html, 'text/html');
+  const removable = doc.querySelectorAll('script, style, noscript');
+  removable.forEach((n) => n.remove());
+
+  const body = doc.body ?? doc.documentElement;
+  if (!body) return '';
+
+  const lines: string[] = [];
+  const blockTags = new Set(['H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'P', 'LI', 'BLOCKQUOTE', 'PRE']);
+
+  const walk = (node: Element) => {
+    const tag = node.tagName.toUpperCase();
+    if (blockTags.has(tag)) {
+      const text = (node.textContent ?? '').replace(/\s+/g, ' ').trim();
+      if (!text) return;
+      if (tag === 'H1') lines.push(`# ${text}`);
+      else if (tag === 'H2') lines.push(`## ${text}`);
+      else if (tag === 'H3' || tag === 'H4' || tag === 'H5' || tag === 'H6') lines.push(`### ${text}`);
+      else if (tag === 'LI') lines.push(`• ${text}`);
+      else lines.push(text);
+      return;
+    }
+
+    const childElements = Array.from(node.children);
+    if (childElements.length === 0) {
+      const text = (node.textContent ?? '').replace(/\s+/g, ' ').trim();
+      if (text) lines.push(text);
+      return;
+    }
+
+    for (const child of childElements) {
+      walk(child);
+    }
+  };
+
+  for (const child of Array.from(body.children)) {
+    walk(child);
+  }
+
+  if (lines.length === 0) {
+    const fallback = (body.textContent ?? '').replace(/\s+/g, ' ').trim();
+    return fallback;
+  }
+
+  return lines.join('\n\n').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+export async function parseDocxArrayBuffer(
+  buffer: ArrayBuffer,
+  fileName: string,
+  sizeBytes: number
+): Promise<ParsedDocumentPayload> {
+  const zip = await JSZip.loadAsync(buffer);
+  const documentXmlFile = zip.file('word/document.xml');
+  if (!documentXmlFile) {
+    throw new Error(
+      'El archivo Word (.docx) no contiene word/document.xml válido o está dañado.'
+    );
+  }
+
+  const xmlText = await documentXmlFile.async('string');
+  const xmlDoc = parseXmlDocument(xmlText);
+
+  let metadataTitle = '';
+  const coreFile = zip.file('docProps/core.xml');
+  if (coreFile) {
+    try {
+      const coreXml = parseXmlDocument(await coreFile.async('string'));
+      const titleEls = getElementsByLocalName(coreXml, 'title');
+      metadataTitle = titleEls[0]?.textContent?.trim() ?? '';
+    } catch {
+      // ignore optional core metadata errors
+    }
+  }
+
+  const paragraphs: string[] = [];
+  const pElements = getElementsByLocalName(xmlDoc, 'p');
+
+  for (const pEl of pElements) {
+    let headingPrefix = '';
+    const pStyleEls = getElementsByLocalName(pEl, 'pStyle');
+    const styleVal = (
+      pStyleEls[0]?.getAttribute('w:val') ||
+      pStyleEls[0]?.getAttribute('val') ||
+      ''
+    ).toLowerCase();
+
+    if (styleVal.includes('heading1') || styleVal.includes('titulo1') || styleVal === 'title') {
+      headingPrefix = '# ';
+    } else if (styleVal.includes('heading2') || styleVal.includes('titulo2')) {
+      headingPrefix = '## ';
+    } else if (/heading[3-6]|titulo[3-6]/.test(styleVal)) {
+      headingPrefix = '### ';
+    }
+
+    const runsText: string[] = [];
+    const descendants = pEl.getElementsByTagName('*');
+    for (let i = 0; i < descendants.length; i += 1) {
+      const node = descendants[i];
+      const lname = node.localName || node.tagName.split(':').pop() || '';
+      if (lname === 't' || lname === 'delText') {
+        runsText.push(node.textContent ?? '');
+      } else if (lname === 'tab') {
+        runsText.push(' ');
+      } else if (lname === 'br') {
+        runsText.push('\n');
+      }
+    }
+
+    const line = runsText.join('').replace(/[ \t]+/g, ' ').trim();
+    if (line) {
+      paragraphs.push(headingPrefix ? `${headingPrefix}${line}` : line);
+    }
+  }
+
+  const normalized = paragraphs.join('\n\n').replace(/\n{3,}/g, '\n\n').trim();
+  const pages = splitPlainTextIntoVirtualPages(normalized, 3000);
+  if (pages.length === 0) {
+    throw new Error('El documento Word (.docx) no contiene texto extraíble.');
+  }
+
+  return {
+    title: metadataTitle || cleanDocumentTitle(fileName),
+    fileName,
+    fileType: 'docx',
+    sizeBytes,
+    pageCount: pages.length,
+    pages,
+  };
+}
+
+export async function parseEpubArrayBuffer(
+  buffer: ArrayBuffer,
+  fileName: string,
+  sizeBytes: number
+): Promise<ParsedDocumentPayload> {
+  const zip = await JSZip.loadAsync(buffer);
+  let opfPath = '';
+
+  const containerFile = zip.file('META-INF/container.xml');
+  if (containerFile) {
+    const containerDoc = parseXmlDocument(await containerFile.async('string'));
+    const rootfiles = getElementsByLocalName(containerDoc, 'rootfile');
+    opfPath = rootfiles[0]?.getAttribute('full-path')?.trim() ?? '';
+  }
+
+  if (!opfPath) {
+    const fallbackOpf = Object.keys(zip.files).find((k) => k.toLowerCase().endsWith('.opf'));
+    if (fallbackOpf) {
+      opfPath = fallbackOpf;
+    }
+  }
+
+  if (!opfPath || !zip.file(opfPath)) {
+    throw new Error(
+      'El archivo ePub no contiene un paquete OPF válido (puede estar dañado o cifrado).'
+    );
+  }
+
+  const opfXml = parseXmlDocument(await zip.file(opfPath)!.async('string'));
+  const titleEls = getElementsByLocalName(opfXml, 'title');
+  const metadataTitle = titleEls[0]?.textContent?.trim() ?? '';
+
+  const manifestMap = new Map<string, { href: string; mediaType: string }>();
+  for (const item of getElementsByLocalName(opfXml, 'item')) {
+    const id = item.getAttribute('id')?.trim();
+    const href = item.getAttribute('href')?.trim();
+    const mediaType = item.getAttribute('media-type')?.trim() ?? '';
+    if (id && href) {
+      manifestMap.set(id, {
+        href: resolveZipRelativePath(opfPath, href),
+        mediaType,
+      });
+    }
+  }
+
+  const chapterPaths: string[] = [];
+  for (const ref of getElementsByLocalName(opfXml, 'itemref')) {
+    const idref = ref.getAttribute('idref')?.trim();
+    if (!idref) continue;
+    const entry = manifestMap.get(idref);
+    if (
+      entry &&
+      (entry.mediaType.includes('html') ||
+        entry.mediaType.includes('xml') ||
+        /\.(x?html?|xml)$/i.test(entry.href))
+    ) {
+      chapterPaths.push(entry.href);
+    }
+  }
+
+  if (chapterPaths.length === 0) {
+    for (const entry of manifestMap.values()) {
+      if (
+        entry.mediaType.includes('html') ||
+        /\.(x?html?)$/i.test(entry.href)
+      ) {
+        chapterPaths.push(entry.href);
+      }
+    }
+  }
+
+  const pages: DocumentPage[] = [];
+  for (const chapPath of chapterPaths) {
+    const chapFile = zip.file(chapPath);
+    if (!chapFile) continue;
+    const rawHtml = await chapFile.async('string');
+    const cleanText = extractTextFromHtmlString(rawHtml);
+    if (!cleanText) continue;
+
+    const virtualPages = splitPlainTextIntoVirtualPages(cleanText, 3000);
+    for (const vp of virtualPages) {
+      pages.push({
+        pageNumber: pages.length + 1,
+        text: vp.text,
+      });
+    }
+  }
+
+  if (pages.length === 0) {
+    throw new Error(
+      'No se encontró texto legible en el archivo ePub (¿ePub con DRM o solo imágenes?).'
+    );
+  }
+
+  return {
+    title: metadataTitle || cleanDocumentTitle(fileName),
+    fileName,
+    fileType: 'epub',
+    sizeBytes,
+    pageCount: pages.length,
+    pages,
+  };
+}
+
 export async function readDocumentFile(file: File): Promise<ParsedDocumentPayload> {
   const lower = file.name.toLowerCase();
 
   if (lower.endsWith('.pdf')) {
     return readPdfFile(file);
+  }
+
+  if (lower.endsWith('.docx')) {
+    const buffer = await file.arrayBuffer();
+    return parseDocxArrayBuffer(buffer, file.name, file.size);
+  }
+
+  if (lower.endsWith('.doc')) {
+    throw new Error(
+      'El formato .doc binario antiguo no es compatible. Guárdalo como Word (.docx) e inténtalo de nuevo.'
+    );
+  }
+
+  if (lower.endsWith('.epub')) {
+    const buffer = await file.arrayBuffer();
+    return parseEpubArrayBuffer(buffer, file.name, file.size);
   }
 
   if (lower.endsWith('.md') || lower.endsWith('.markdown')) {
@@ -359,13 +652,15 @@ export async function readDocumentFile(file: File): Promise<ParsedDocumentPayloa
     };
   }
 
-  throw new Error('Formato no compatible. Sube un archivo PDF con texto, TXT o Markdown.');
+  throw new Error(
+    'Formato no compatible. Sube un archivo PDF con texto, Word (.docx), ePub (.epub), Markdown (.md) o TXT (.txt).'
+  );
 }
 
 export function buildAnalysisStartText(
   pages: DocumentPage[],
-  maxPages = 14,
-  maxChars = 15000
+  maxPages = 10,
+  maxChars = 9500
 ): string {
   const parts: string[] = [];
   let total = 0;
@@ -388,10 +683,12 @@ export function buildAnalysisStartText(
 
 export function extractCandidateHeadings(
   pages: DocumentPage[],
-  maxCandidates = 450
+  maxCandidates = 180,
+  maxChars = 6500
 ): string {
   const candidates: string[] = [];
   const seen = new Set<string>();
+  let totalChars = 0;
 
   for (const page of pages) {
     const lines = page.text
@@ -415,8 +712,12 @@ export function extractCandidateHeadings(
       if (hasKeyword || hasNumbering || isAllCaps || isMarkdownHeading) {
         const entry = `p${page.pageNumber}: ${cleaned}`;
         if (!seen.has(entry)) {
+          if (totalChars + entry.length + 1 > maxChars) {
+            return candidates.join('\n') || 'p1: Inicio del documento';
+          }
           seen.add(entry);
           candidates.push(entry);
+          totalChars += entry.length + 1;
           if (candidates.length >= maxCandidates) {
             return candidates.join('\n');
           }

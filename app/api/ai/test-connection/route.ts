@@ -36,9 +36,15 @@ export async function POST(req: NextRequest) {
 
     return NextResponse.json({
       ok: true,
-      message: `Conexión exitosa (${result.text.slice(0, 40) || 'OK'}).`,
+      message: result.fallbackTriggered
+        ? `Conexión verificada con respaldo (${result.usedModelId}): ${result.text.slice(0, 40) || 'OK'}.`
+        : `Conexión exitosa (${result.text.slice(0, 40) || 'OK'}).`,
       tokensIn: result.tokensIn,
       tokensOut: result.tokensOut,
+      requestedModelId: result.requestedModelId,
+      usedModelId: result.usedModelId,
+      fallbackTriggered: result.fallbackTriggered,
+      fallbackReason: result.fallbackReason,
     });
   } catch (err) {
     const message =

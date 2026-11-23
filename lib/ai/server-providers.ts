@@ -1,6 +1,8 @@
 import { GoogleGenAI, Type, type Schema } from '@google/genai';
 import type { ProviderId } from '@/lib/types/domain';
 
+export const DEFAULT_GEMINI_MODEL = 'gemini-3.1-flash-lite';
+
 export interface ModelInvocationRequest {
   providerId: ProviderId;
   modelId: string;
@@ -14,64 +16,268 @@ export interface ModelInvocationResult {
   text: string;
   tokensIn: number;
   tokensOut: number;
+  requestedModelId: string;
+  usedModelId: string;
+  fallbackTriggered: boolean;
+  fallbackReason?: string;
 }
 
 export const GeminiSchemaType = Type;
 
-function isRetryableError(err: unknown): { retryable: boolean; delayMs: number } {
+function isAuthOrMissingKeyError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
   const lower = msg.toLowerCase();
-  if (
-    msg.includes('429') ||
-    msg.includes('RESOURCE_EXHAUSTED') ||
-    lower.includes('rate limit') ||
-    lower.includes('too many requests')
-  ) {
-    return { retryable: true, delayMs: 5000 };
+  return (
+    msg.includes('API_KEY_INVALID') ||
+    msg.includes('401') ||
+    msg.includes('403') ||
+    lower.includes('falta la llave api') ||
+    lower.includes('llave api fue rechazada') ||
+    lower.includes('api key not valid')
+  );
+}
+
+function getGeminiDisplayName(modelId: string): string {
+  switch (modelId.trim()) {
+    case 'gemini-3.1-flash-lite':
+      return 'Gemini 3.1 Flash Lite';
+    case 'gemini-3.5-flash-lite':
+      return 'Gemini 3.5 Flash Lite';
+    case 'gemini-4-hydrogen':
+      return 'Gemini 4 Hydrogen';
+    case 'gemini-4-neon':
+      return 'Gemini 4 Neon';
+    default:
+      return modelId;
   }
-  if (
-    msg.includes('503') ||
-    msg.includes('UNAVAILABLE') ||
+}
+
+function getGeminiFallbackCandidates(requestedModelId: string): string[] {
+  const trimmed = requestedModelId.trim();
+  const baseOrder =
+    trimmed === 'gemini-3.1-flash-lite'
+      ? ['gemini-3.5-flash-lite', 'gemini-4-hydrogen', 'gemini-4-neon']
+      : trimmed === 'gemini-3.5-flash-lite'
+        ? ['gemini-3.1-flash-lite', 'gemini-4-hydrogen', 'gemini-4-neon']
+        : trimmed === 'gemini-4-hydrogen'
+          ? ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-4-neon']
+          : [
+              'gemini-3.5-flash-lite',
+              'gemini-3.1-flash-lite',
+              'gemini-4-hydrogen',
+              'gemini-4-neon',
+            ];
+  return baseOrder.filter((id) => id !== trimmed);
+}
+
+function shouldAutoFallbackGemini(
+  providerId: ProviderId,
+  err: unknown
+): boolean {
+  if (providerId !== 'gemini') return false;
+  if (isAuthOrMissingKeyError(err)) return false;
+  return true;
+}
+
+function isDailyQuotaExhaustedError(err: unknown): boolean {
+  const raw = err instanceof Error ? err.message : String(err);
+  const lower = raw.toLowerCase();
+  return (
+    lower.includes('per day') ||
+    lower.includes('free_tier_requests') ||
+    lower.includes('generate_content_free_tier_requests') ||
+    /retry in \d+h/i.test(raw)
+  );
+}
+
+function isRateLimitError(err: unknown): boolean {
+  const raw = err instanceof Error ? err.message : String(err);
+  const lower = raw.toLowerCase();
+  return (
+    raw.includes('429') ||
+    raw.includes('RESOURCE_EXHAUSTED') ||
+    lower.includes('rate limit') ||
+    lower.includes('too many requests') ||
+    lower.includes('quota')
+  );
+}
+
+function isOverloaded503Error(err: unknown): boolean {
+  const raw = err instanceof Error ? err.message : String(err);
+  const lower = raw.toLowerCase();
+  return (
+    raw.includes('503') ||
+    raw.includes('UNAVAILABLE') ||
     lower.includes('high demand') ||
     lower.includes('overloaded')
-  ) {
-    return { retryable: true, delayMs: 2500 };
+  );
+}
+
+function parseRetryDelayMs(err: unknown, defaultMs: number): number {
+  const raw = err instanceof Error ? err.message : String(err);
+  const match = raw.match(/retry in\s+(\d+(?:\.\d+)?)s/i);
+  if (match) {
+    const secs = Number(match[1]);
+    if (Number.isFinite(secs) && secs > 0) {
+      return Math.min(5500, Math.max(1500, Math.ceil(secs * 1000)));
+    }
+  }
+  return defaultMs;
+}
+
+function summarizeFallbackReason(
+  err: unknown,
+  requestedModelId: string,
+  fallbackModelId: string
+): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  const fallbackLabel = getGeminiDisplayName(fallbackModelId);
+  if (isOverloaded503Error(err)) {
+    return `El modelo ${requestedModelId} tuvo saturación temporal (503). Se completó automáticamente con ${fallbackLabel}.`;
+  }
+  if (isRateLimitError(err)) {
+    return `El modelo ${requestedModelId} alcanzó límite de demanda/cuota (429). Se completó automáticamente con ${fallbackLabel}.`;
+  }
+  if (raw.includes('404') || raw.includes('NOT_FOUND')) {
+    return `El modelo ${requestedModelId} no estuvo disponible (404). Se completó automáticamente con ${fallbackLabel}.`;
+  }
+  return `El modelo ${requestedModelId} falló al responder. Se completó automáticamente con ${fallbackLabel}.`;
+}
+
+function summarizeModelFailureShort(modelId: string, err: unknown): string {
+  const label = getGeminiDisplayName(modelId);
+  if (isOverloaded503Error(err)) {
+    return `${label}: saturación temporal (503)`;
+  }
+  if (isDailyQuotaExhaustedError(err)) {
+    return `${label}: cuota diaria gratuita agotada (429)`;
+  }
+  if (isRateLimitError(err)) {
+    return `${label}: límite temporal de solicitudes (429)`;
+  }
+  const raw = err instanceof Error ? err.message : String(err);
+  if (raw.includes('404') || raw.includes('NOT_FOUND')) {
+    return `${label}: no disponible (404)`;
+  }
+  return `${label}: error temporal`;
+}
+
+function attachStatusCode(error: Error, statusCode: number): Error {
+  return Object.assign(error, { statusCode });
+}
+
+function isRetryableError(err: unknown): { retryable: boolean; delayMs: number } {
+  if (isDailyQuotaExhaustedError(err)) {
+    // Daily quota won't recover in 2 seconds; jump straight to the next fallback model.
+    return { retryable: false, delayMs: 0 };
+  }
+  if (isRateLimitError(err)) {
+    return { retryable: true, delayMs: parseRetryDelayMs(err, 2800) };
+  }
+  if (isOverloaded503Error(err)) {
+    return { retryable: true, delayMs: 1800 };
   }
   return { retryable: false, delayMs: 0 };
 }
 
 function formatProviderError(err: unknown): Error {
   const raw = err instanceof Error ? err.message : String(err);
-  if (raw.includes('503') || raw.includes('UNAVAILABLE') || raw.toLowerCase().includes('high demand')) {
-    return new Error(
-      'El modelo seleccionado está experimentando alta demanda temporal (503). Vuelve a intentarlo en unos segundos o cambia temporalmente a otro modelo (por ejemplo, Gemini 3.1 Flash Lite).'
+  if (isOverloaded503Error(err)) {
+    return attachStatusCode(
+      new Error(
+        'El modelo seleccionado está experimentando alta demanda temporal (503). Vuelve a intentarlo en unos segundos o prueba otro modelo en el selector.'
+      ),
+      503
     );
   }
-  if (raw.includes('API_KEY_INVALID') || raw.includes('401') || raw.includes('403')) {
-    return new Error(
-      'La llave API fue rechazada por el proveedor. Verifica la llave configurada en Configuración > Proveedores de IA.'
+  if (isDailyQuotaExhaustedError(err)) {
+    return attachStatusCode(
+      new Error(
+        'Se alcanzó el límite diario gratuito (429) de la llave API actual. Configura tu propia llave API de Google Gemini en Configuración > Proveedores de IA o cambia a otro modelo disponible.'
+      ),
+      429
+    );
+  }
+  if (isRateLimitError(err)) {
+    return attachStatusCode(
+      new Error(
+        'Se alcanzó el límite temporal de solicitudes por minuto (429). Espera unos segundos y vuelve a intentarlo.'
+      ),
+      429
+    );
+  }
+  if (isAuthOrMissingKeyError(err)) {
+    return attachStatusCode(
+      new Error(
+        'La llave API fue rechazada por el proveedor. Verifica la llave configurada en Configuración > Proveedores de IA.'
+      ),
+      401
     );
   }
   if (raw.includes('404') || raw.includes('NOT_FOUND')) {
-    return new Error(
-      'El modelo seleccionado no está disponible o su identificador es inválido. Selecciona otro modelo en Configuración.'
+    return attachStatusCode(
+      new Error(
+        'El modelo seleccionado no está disponible o su identificador es inválido. Selecciona otro modelo en Configuración.'
+      ),
+      404
     );
   }
   return err instanceof Error ? err : new Error(raw);
+}
+
+function buildFallbackChainFailureError(
+  attempts: Array<{ modelId: string; err: unknown }>
+): Error {
+  const allDaily429 = attempts.every((a) => isDailyQuotaExhaustedError(a.err));
+  const any503 = attempts.some((a) => isOverloaded503Error(a.err));
+  const any429 = attempts.some((a) => isRateLimitError(a.err));
+  const summaryList = attempts
+    .map((a) => summarizeModelFailureShort(a.modelId, a.err))
+    .join(' · ');
+
+  if (allDaily429) {
+    return attachStatusCode(
+      new Error(
+        `Se agotó la cuota diaria gratuita (429) en los modelos de respaldo (${summaryList}). Configura tu propia llave API de Gemini en Configuración > Proveedores de IA.`
+      ),
+      429
+    );
+  }
+
+  if (any503) {
+    return attachStatusCode(
+      new Error(
+        `Los servidores de Gemini están con alta demanda temporal (503) y los respaldos automáticos tampoco pudieron completar la solicitud (${summaryList}). Espera unos segundos y vuelve a intentarlo.`
+      ),
+      503
+    );
+  }
+
+  if (any429) {
+    return attachStatusCode(
+      new Error(
+        `Se alcanzó el límite temporal de demanda/cuota (429) en los modelos intentados (${summaryList}). Espera unos segundos o configura tu propia llave API en Configuración.`
+      ),
+      429
+    );
+  }
+
+  const last = attempts[attempts.length - 1];
+  return formatProviderError(last?.err ?? new Error('No se pudo completar la solicitud de IA.'));
 }
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-export async function invokeWithRateLimitRetry(
+async function runTextWithRetry(
   req: ModelInvocationRequest,
-  maxAttempts = 3
-): Promise<ModelInvocationResult> {
+  maxAttempts: number
+): Promise<{ text: string; tokensIn: number; tokensOut: number }> {
   let lastError: unknown;
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     try {
-      return await invokeTextModel(req);
+      return await invokeRawTextModel(req);
     } catch (err) {
       lastError = err;
       const check = isRetryableError(err);
@@ -79,15 +285,75 @@ export async function invokeWithRateLimitRetry(
         await sleep(check.delayMs);
         continue;
       }
-      throw formatProviderError(err);
+      throw err;
     }
   }
-  throw formatProviderError(lastError);
+  throw lastError;
 }
 
-export async function invokeTextModel(
-  req: ModelInvocationRequest
+export async function invokeWithRateLimitRetry(
+  req: ModelInvocationRequest,
+  maxAttempts = 3
 ): Promise<ModelInvocationResult> {
+  const requestedModelId = req.modelId?.trim() || DEFAULT_GEMINI_MODEL;
+  const primaryAttempts =
+    req.providerId === 'gemini' ? Math.min(maxAttempts, 2) : maxAttempts;
+  const startedAt = Date.now();
+  const fallbackBudgetMs = 24_000;
+
+  try {
+    const res = await runTextWithRetry(
+      { ...req, modelId: requestedModelId },
+      primaryAttempts
+    );
+    return {
+      ...res,
+      requestedModelId,
+      usedModelId: requestedModelId,
+      fallbackTriggered: false,
+    };
+  } catch (primaryErr) {
+    if (shouldAutoFallbackGemini(req.providerId, primaryErr)) {
+      const candidates = getGeminiFallbackCandidates(requestedModelId);
+      const attempts: Array<{ modelId: string; err: unknown }> = [
+        { modelId: requestedModelId, err: primaryErr },
+      ];
+      for (const fallbackModelId of candidates) {
+        if (attempts.length > 1 && Date.now() - startedAt > fallbackBudgetMs) {
+          break;
+        }
+        try {
+          const fallbackRes = await runTextWithRetry(
+            { ...req, modelId: fallbackModelId },
+            1
+          );
+          return {
+            ...fallbackRes,
+            requestedModelId,
+            usedModelId: fallbackModelId,
+            fallbackTriggered: true,
+            fallbackReason: summarizeFallbackReason(
+              primaryErr,
+              requestedModelId,
+              fallbackModelId
+            ),
+          };
+        } catch (candidateErr) {
+          attempts.push({ modelId: fallbackModelId, err: candidateErr });
+          if (isAuthOrMissingKeyError(candidateErr)) {
+            throw formatProviderError(candidateErr);
+          }
+        }
+      }
+      throw buildFallbackChainFailureError(attempts);
+    }
+    throw formatProviderError(primaryErr);
+  }
+}
+
+async function invokeRawTextModel(
+  req: ModelInvocationRequest
+): Promise<{ text: string; tokensIn: number; tokensOut: number }> {
   const modelId = req.modelId?.trim();
   if (!modelId) {
     throw new Error('Debes seleccionar un modelo válido en Configuración.');
@@ -118,14 +384,19 @@ export async function invokeTextModel(
       systemInstruction?: string;
       responseMimeType?: string;
       responseSchema?: Schema;
+      maxOutputTokens?: number;
     } = {};
 
     if (req.systemInstruction) {
       config.systemInstruction = req.systemInstruction;
+    } else if (req.jsonSchema) {
+      config.systemInstruction =
+        'Responde exclusivamente con un objeto JSON válido que cumpla el esquema solicitado. No devuelvas HTML ni texto adicional.';
     }
     if (req.jsonSchema) {
       config.responseMimeType = 'application/json';
       config.responseSchema = req.jsonSchema;
+      config.maxOutputTokens = 8192;
     }
 
     const response = await ai.models.generateContent({
@@ -238,6 +509,18 @@ export async function invokeTextModel(
   };
 }
 
+export async function invokeTextModel(
+  req: ModelInvocationRequest
+): Promise<ModelInvocationResult> {
+  const res = await invokeRawTextModel(req);
+  return {
+    ...res,
+    requestedModelId: req.modelId,
+    usedModelId: req.modelId,
+    fallbackTriggered: false,
+  };
+}
+
 export interface BrandingStep1Part {
   text?: string;
   inlineData?: {
@@ -272,18 +555,13 @@ function createGeminiClient(apiKey?: string): GoogleGenAI {
   });
 }
 
-export async function invokeGeminiBrandingStep1(
+async function runGeminiBrandingStep1Model(
+  ai: GoogleGenAI,
   req: BrandingStep1Request,
-  maxAttempts = 3
-): Promise<ModelInvocationResult> {
-  const modelId = req.modelId?.trim();
-  if (!modelId) {
-    throw new Error('Debes seleccionar un modelo de Gemini válido en Configuración.');
-  }
-
-  const ai = createGeminiClient(req.apiKey);
+  modelId: string,
+  maxAttempts: number
+): Promise<{ text: string; tokensIn: number; tokensOut: number }> {
   let lastError: unknown;
-
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     try {
       const config: Record<string, unknown> = {
@@ -315,33 +593,89 @@ export async function invokeGeminiBrandingStep1(
         await sleep(check.delayMs);
         continue;
       }
-      throw formatProviderError(err);
+      throw err;
     }
   }
-
-  throw formatProviderError(lastError);
+  throw lastError;
 }
 
-export async function streamGeminiBrandingStep2(params: {
-  modelId: string;
-  apiKey?: string;
-  systemInstruction: string;
-  userMessage: string;
-  onChunk: (delta: string) => void;
-  signal?: AbortSignal;
-}): Promise<{ finishReason: string; truncated: boolean }> {
-  const modelId = params.modelId?.trim();
-  if (!modelId) {
-    throw new Error('Debes seleccionar un modelo de Gemini válido en Configuración.');
-  }
+export async function invokeGeminiBrandingStep1(
+  req: BrandingStep1Request,
+  maxAttempts = 3
+): Promise<ModelInvocationResult> {
+  const requestedModelId = req.modelId?.trim() || DEFAULT_GEMINI_MODEL;
+  const ai = createGeminiClient(req.apiKey);
+  const primaryAttempts = Math.min(maxAttempts, 2);
 
-  const ai = createGeminiClient(params.apiKey);
+  try {
+    const res = await runGeminiBrandingStep1Model(
+      ai,
+      req,
+      requestedModelId,
+      primaryAttempts
+    );
+    return {
+      ...res,
+      requestedModelId,
+      usedModelId: requestedModelId,
+      fallbackTriggered: false,
+    };
+  } catch (primaryErr) {
+    if (shouldAutoFallbackGemini('gemini', primaryErr)) {
+      const candidates = getGeminiFallbackCandidates(requestedModelId);
+      const attempts: Array<{ modelId: string; err: unknown }> = [
+        { modelId: requestedModelId, err: primaryErr },
+      ];
+      for (const fallbackModelId of candidates) {
+        try {
+          const fallbackRes = await runGeminiBrandingStep1Model(
+            ai,
+            req,
+            fallbackModelId,
+            Math.min(maxAttempts, 2)
+          );
+          return {
+            ...fallbackRes,
+            requestedModelId,
+            usedModelId: fallbackModelId,
+            fallbackTriggered: true,
+            fallbackReason: summarizeFallbackReason(
+              primaryErr,
+              requestedModelId,
+              fallbackModelId
+            ),
+          };
+        } catch (candidateErr) {
+          attempts.push({ modelId: fallbackModelId, err: candidateErr });
+          if (isAuthOrMissingKeyError(candidateErr)) {
+            throw formatProviderError(candidateErr);
+          }
+        }
+      }
+      throw buildFallbackChainFailureError(attempts);
+    }
+    throw formatProviderError(primaryErr);
+  }
+}
+
+async function runStreamBrandingStep2(
+  ai: GoogleGenAI,
+  params: {
+    modelId: string;
+    systemInstruction: string;
+    userMessage: string;
+    onChunk: (delta: string) => void;
+    signal?: AbortSignal;
+  }
+): Promise<{ finishReason: string; truncated: boolean; emittedAnyChunk: boolean }> {
+  let emittedAnyChunk = false;
   let lastError: unknown;
 
   for (let attempt = 1; attempt <= 2; attempt += 1) {
+    emittedAnyChunk = false;
     try {
       const stream = await ai.models.generateContentStream({
-        model: modelId,
+        model: params.modelId,
         contents: params.userMessage,
         config: {
           systemInstruction: params.systemInstruction,
@@ -356,6 +690,7 @@ export async function streamGeminiBrandingStep2(params: {
         }
         const delta = chunk.text ?? '';
         if (delta) {
+          emittedAnyChunk = true;
           params.onChunk(delta);
         }
         const chunkReason = chunk.candidates?.[0]?.finishReason;
@@ -366,18 +701,109 @@ export async function streamGeminiBrandingStep2(params: {
 
       const truncated =
         finishReason === 'MAX_TOKENS' || finishReason === 'LENGTH';
-      return { finishReason, truncated };
+      return { finishReason, truncated, emittedAnyChunk };
     } catch (err) {
       lastError = err;
       const check = isRetryableError(err);
-      if (check.retryable && attempt < 2 && !params.signal?.aborted) {
+      if (
+        check.retryable &&
+        attempt < 2 &&
+        !emittedAnyChunk &&
+        !params.signal?.aborted
+      ) {
         await sleep(check.delayMs);
         continue;
       }
-      throw formatProviderError(err);
+      throw Object.assign(err instanceof Error ? err : new Error(String(err)), {
+        emittedAnyChunk,
+      });
     }
   }
 
-  throw formatProviderError(lastError);
+  throw lastError;
 }
+
+export async function streamGeminiBrandingStep2(params: {
+  modelId: string;
+  apiKey?: string;
+  systemInstruction: string;
+  userMessage: string;
+  onChunk: (delta: string) => void;
+  signal?: AbortSignal;
+}): Promise<{
+  finishReason: string;
+  truncated: boolean;
+  requestedModelId: string;
+  usedModelId: string;
+  fallbackTriggered: boolean;
+  fallbackReason?: string;
+}> {
+  const requestedModelId = params.modelId?.trim() || DEFAULT_GEMINI_MODEL;
+  const ai = createGeminiClient(params.apiKey);
+
+  try {
+    const res = await runStreamBrandingStep2(ai, {
+      modelId: requestedModelId,
+      systemInstruction: params.systemInstruction,
+      userMessage: params.userMessage,
+      onChunk: params.onChunk,
+      signal: params.signal,
+    });
+    return {
+      finishReason: res.finishReason,
+      truncated: res.truncated,
+      requestedModelId,
+      usedModelId: requestedModelId,
+      fallbackTriggered: false,
+    };
+  } catch (primaryErr) {
+    const emittedBeforeErr = Boolean(
+      (primaryErr as { emittedAnyChunk?: boolean } | null)?.emittedAnyChunk
+    );
+    if (
+      !emittedBeforeErr &&
+      !params.signal?.aborted &&
+      shouldAutoFallbackGemini('gemini', primaryErr)
+    ) {
+      const candidates = getGeminiFallbackCandidates(requestedModelId);
+      const attempts: Array<{ modelId: string; err: unknown }> = [
+        { modelId: requestedModelId, err: primaryErr },
+      ];
+      for (const fallbackModelId of candidates) {
+        try {
+          const fallbackRes = await runStreamBrandingStep2(ai, {
+            modelId: fallbackModelId,
+            systemInstruction: params.systemInstruction,
+            userMessage: params.userMessage,
+            onChunk: params.onChunk,
+            signal: params.signal,
+          });
+          return {
+            finishReason: fallbackRes.finishReason,
+            truncated: fallbackRes.truncated,
+            requestedModelId,
+            usedModelId: fallbackModelId,
+            fallbackTriggered: true,
+            fallbackReason: summarizeFallbackReason(
+              primaryErr,
+              requestedModelId,
+              fallbackModelId
+            ),
+          };
+        } catch (candidateErr) {
+          attempts.push({ modelId: fallbackModelId, err: candidateErr });
+          const emittedInFallback = Boolean(
+            (candidateErr as { emittedAnyChunk?: boolean } | null)?.emittedAnyChunk
+          );
+          if (emittedInFallback || isAuthOrMissingKeyError(candidateErr)) {
+            throw formatProviderError(candidateErr);
+          }
+        }
+      }
+      throw buildFallbackChainFailureError(attempts);
+    }
+    throw formatProviderError(primaryErr);
+  }
+}
+
 

@@ -265,7 +265,7 @@ export async function POST(req: NextRequest) {
       url?: string;
     };
 
-    const modelId = body.modelId?.trim() || 'gemini-4-neon';
+    const modelId = body.modelId?.trim() || 'gemini-3.1-flash-lite';
     const sourceType = body.sourceType;
     if (!sourceType) {
       return NextResponse.json(
@@ -348,6 +348,9 @@ Devuelve ÚNICAMENTE un JSON válido que cumpla exactamente este esquema:
     let lastValidationError: Error | null = null;
     let tokensIn = 0;
     let tokensOut = 0;
+    let usedModelId = modelId;
+    let fallbackTriggered = false;
+    let fallbackReason: string | undefined;
 
     // §6.1: validate JSON + #RRGGBB format; retry once if invalid
     for (let validationAttempt = 1; validationAttempt <= 2; validationAttempt += 1) {
@@ -364,7 +367,7 @@ Devuelve ÚNICAMENTE un JSON válido que cumpla exactamente este esquema:
       let result;
       try {
         result = await invokeGeminiBrandingStep1({
-          modelId,
+          modelId: usedModelId,
           apiKey: body.apiKey,
           systemInstruction: STEP1_EXTRACTION_PROMPT,
           parts: attemptParts,
@@ -378,6 +381,11 @@ Devuelve ÚNICAMENTE un JSON válido que cumpla exactamente este esquema:
         throw err;
       }
 
+      if (result.fallbackTriggered) {
+        fallbackTriggered = true;
+        fallbackReason = result.fallbackReason;
+        usedModelId = result.usedModelId;
+      }
       tokensIn += result.tokensIn;
       tokensOut += result.tokensOut;
 
@@ -412,6 +420,10 @@ Devuelve ÚNICAMENTE un JSON válido que cumpla exactamente este esquema:
       extraction,
       tokensIn,
       tokensOut,
+      requestedModelId: modelId,
+      usedModelId,
+      fallbackTriggered,
+      fallbackReason,
     });
   } catch (err) {
     const message =
