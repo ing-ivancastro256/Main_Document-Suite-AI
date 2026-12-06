@@ -4,7 +4,6 @@ import { NextResponse } from 'next/server';
 import {
   ANALYSIS_PROMPT_TEMPLATE,
   BLOCK_TRANSLATION_PROMPT_TEMPLATE,
-  SECTION_SUMMARY_PROMPT_TEMPLATE,
 } from '@/lib/prompts/translation-prompts';
 import {
   MULTIFUENTE_CHAPTER_WRITER_TEMPLATE,
@@ -88,18 +87,6 @@ const INLINE_PROMPTS: FactoryPromptDefinition[] = [
     versionLabel: '1.6',
     defaultFileKey: 'inline:doc-analysis',
     content: ANALYSIS_PROMPT_TEMPLATE,
-  },
-  {
-    id: 'prompt-doc-section-summary',
-    slug: 'doc-section-summary-prompt',
-    name: 'Resumen de sección de documento',
-    description:
-      'Genera un resumen editorial breve (2 a 3 líneas) en español para una sección o capítulo del documento.',
-    category: 'Análisis y Traducción',
-    origin: 'Módulo Resúmenes de documento · lib/prompts/translation-prompts.ts',
-    versionLabel: '1.0',
-    defaultFileKey: 'inline:doc-section-summary',
-    content: SECTION_SUMMARY_PROMPT_TEMPLATE,
   },
   {
     id: 'prompt-doc-translation',

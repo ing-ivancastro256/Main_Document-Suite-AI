@@ -88,37 +88,6 @@ export function buildAnalysisPrompt(params: {
   return renderAnalysisPromptTemplate(ANALYSIS_PROMPT_TEMPLATE, params);
 }
 
-export const SECTION_SUMMARY_PROMPT_TEMPLATE = `Resume esta sección en español en 2 o 3 líneas claras y directas (qué tema aborda y qué ideas clave presenta). No empieces con 'Esta sección trata de...'. Ve directo al contenido.
-
-SECCIÓN: {{SECTION_TITLE}}
-TEXTO:
-{{SECTION_TEXT}}`;
-
-export function renderSectionSummaryPromptTemplate(
-  template: string | undefined,
-  params: {
-    sectionTitle: string;
-    sectionText: string;
-  }
-): string {
-  const source = template?.trim() ? template : SECTION_SUMMARY_PROMPT_TEMPLATE;
-  let rendered = source
-    .replace(/\{\{SECTION_TITLE\}\}/g, params.sectionTitle)
-    .replace(/\{\{SECTION_TEXT\}\}/g, params.sectionText);
-
-  if (!source.includes('{{SECTION_TEXT}}')) {
-    rendered += `\n\nSECCIÓN: ${params.sectionTitle}\nTEXTO:\n${params.sectionText}`;
-  }
-  return rendered;
-}
-
-export function buildSectionSummaryPrompt(params: {
-  sectionTitle: string;
-  sectionText: string;
-}): string {
-  return renderSectionSummaryPromptTemplate(SECTION_SUMMARY_PROMPT_TEMPLATE, params);
-}
-
 export const BLOCK_TRANSLATION_PROMPT_TEMPLATE = `Eres un traductor editorial profesional. Traduce exclusivamente el capítulo o sección indicada al {{TARGET_LANGUAGE}} con total fidelidad estructural y naturalidad, manteniendo exactamente la misma estructura visual y de párrafos del libro original.
 
 CAPÍTULO O SECCIÓN: {{SECTION_TITLE}} (Cabecera asignada: H{{SECTION_LEVEL}})

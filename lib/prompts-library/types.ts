@@ -21,7 +21,6 @@ export type BuiltInPromptSlug =
   | ReingenieriaPromptSlug
   | 'branding-extractor'
   | 'doc-analysis-prompt'
-  | 'doc-section-summary-prompt'
   | 'doc-translation-prompt';
 
 export const ALL_BUILT_IN_PROMPT_SLUGS: BuiltInPromptSlug[] = [
@@ -30,7 +29,6 @@ export const ALL_BUILT_IN_PROMPT_SLUGS: BuiltInPromptSlug[] = [
   'script-persuader-2-2',
   'branding-extractor',
   'doc-analysis-prompt',
-  'doc-section-summary-prompt',
   'doc-translation-prompt',
   'multifuente-source-analyzer',
   'multifuente-master-index',
@@ -48,7 +46,6 @@ export type AIFunctionId =
   | 'guion-yt-persuader'
   | 'doc-analysis'
   | 'doc-translation'
-  | 'doc-section-summary'
   | 'multifuente-source-analyzer'
   | 'multifuente-master-index'
   | 'multifuente-chapter-writer'

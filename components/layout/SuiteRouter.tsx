@@ -15,7 +15,6 @@ import { SearchView } from '@/components/views/SearchView';
 import { SettingsView } from '@/components/views/SettingsView';
 import { TraducirDocumentoView } from '@/components/views/TraducirDocumentoView';
 import { UploadDocumentView } from '@/components/views/UploadDocumentView';
-import { UtilitiesView } from '@/components/views/UtilitiesView';
 import { DocumentWorkspaceView } from '@/components/views/document/DocumentWorkspaceView';
 
 export function SuiteRouter() {
@@ -70,9 +69,6 @@ export function SuiteRouter() {
     }
     if (pathname === '/reingenieria') {
       return <ReingenieriaView />;
-    }
-    if (pathname === '/utilidades') {
-      return <UtilitiesView />;
     }
     if (pathname === '/branding') {
       return <BrandingView />;

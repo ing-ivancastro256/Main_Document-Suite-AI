@@ -81,16 +81,6 @@ export const AI_FUNCTION_DEFINITIONS: AIFunctionDefinition[] = [
     recommendedCategory: 'Análisis y Traducción',
   },
   {
-    id: 'doc-section-summary',
-    name: 'Resumen editorial por sección',
-    moduleName: 'Análisis y Traducción',
-    moduleHref: '/traducir',
-    description:
-      'Produce resúmenes breves de 2 a 3 líneas por capítulo o sección del documento.',
-    defaultPromptSlug: 'doc-section-summary-prompt',
-    recommendedCategory: 'Análisis y Traducción',
-  },
-  {
     id: 'multifuente-source-analyzer',
     name: 'Prompt 1 · Analizador individual por fuente',
     moduleName: 'PDF multifuente',
