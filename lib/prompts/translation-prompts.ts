@@ -20,8 +20,10 @@ Responde EXCLUSIVAMENTE con un JSON válido (sin texto antes ni después, sin bl
   "tipo_documento": "ej: Libro técnico, Manual, Guía, Ensayo, Informe",
   "tema_principal": "descripción breve en español (1-2 frases) del tema central",
   "resumen_general": "Resumen ejecutivo amplio y claro en español (2 a 4 párrafos): qué es el libro, de qué trata, por qué es importante este tema, qué problemas o dolores principales ataca y qué solución concreta entrega.",
-  "metodo_mecanismo": "Explica en español el método, mecanismo, sistema o enfoque principal que enseña o propone el libro para lograr resultados (o su estructura didáctica si es una guía).",
-  "cliente_ideal": "Describe en español quién es el lector o cliente ideal principal al que va dirigido el libro y otros perfiles secundarios de clientes/lectores que también pueden aprovecharlo.",
+  "cliente_ideal": "PERSONA: Describe en español quién es el lector o cliente ideal principal al que va dirigido el libro y qué perfiles secundarios de personas o negocios también se benefician.",
+  "problema_resuelve": "PROBLEMA: Explica en español cuál es el problema principal y cuáles son los problemas secundarios, síntomas o dolores específicos que resuelve el libro.",
+  "promesa_resultado": "PROMESA: Describe en español cuál es el resultado concreto, beneficio o transformación tangible que logra el lector luego de haber leído y aplicado el libro.",
+  "metodo_mecanismo": "SOLUCIÓN: Explica en español el método, mecanismo, sistema, marco de trabajo o enfoque principal que propone el libro para lograr esa transformación (o su estructura didáctica si es una guía).",
   "indice_origen": "original | generado",
   "indice_texto": "Índice completo del documento en texto plano limpio (una línea por entrada con salto de línea \\n). DEBE tener EXACTAMENTE la misma cantidad de entradas, títulos y orden que el arreglo 'secciones'.",
   "secciones": [
@@ -138,7 +140,7 @@ REGLAS ESTRICTAS:
    - TRADUCCIÓN DE PORTADA: Si la sección actual corresponde a la Portada (\`Portada\` / \`Cover\`), traduce completamente al {{TARGET_LANGUAGE}} el título del libro (como \`# Título en español\`), el subtítulo o promesa (como \`## Subtítulo en español\`) y cualquier bajada o etiqueta editorial, conservando intactos los nombres propios de autores, marcas o editoriales.
    - Cada palabra, frase, titular, subtítulo o inicio de elemento de lista que esté en **negrita** (**...**) o *cursiva* (*...*) en el texto original DEBE conservar exactamente esa misma marca alrededor de su traducción equivalente (por ejemplo, si 1 palabra en negrita se traduce como 2 palabras, ambas palabras traducidas van dentro de **...**).
    - Nunca uses etiquetas HTML como <u> ni comillas angulares \`«...»\` (usa siempre \`"..."\`); cierra toda marca de **negrita** o *cursiva* dentro del mismo párrafo y no inventes formatos en frases que no los tenían.
-   - Conserva las listas exactamente igual: viñetas (• o -) o numeración (1., 2., 3.) al inicio de cada elemento, respetando si parte de la viñeta va en **negrita** y el resto normal.
+   - Conserva las listas y todos sus niveles de anidación exactamente como en el original: respeta la sangría exacta (2 espacios por nivel: nivel 1 con •, nivel 2 con "  ◦ ", nivel 3 con "    ▪ ", nivel 4+ manteniendo su sangría) o la numeración jerárquica (1., "  a)", "    i.", etc.) y el formato interno (si parte de la viñeta va en **negrita** y el resto normal). Si el texto original trae subviñetas codificadas como "o " debajo de una viñeta •, tradúcelas como subviñetas anidadas "  ◦ " conservando su sangría y jerarquía.
 9. Devuelve solo la traducción, sin encabezados adicionales, sin bloques \`\`\` ni etiquetas HTML.
 {{GLOSSARY_RULE}}{{CONTEXT_SECTION}}
 TEXTO DEL CAPÍTULO ({{PARAGRAPH_COUNT}} párrafos):

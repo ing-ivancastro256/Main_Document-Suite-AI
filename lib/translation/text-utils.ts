@@ -4,6 +4,10 @@ import {
   isStandalonePageNumberLine,
   stripInlineMarkdownMarkers,
 } from '@/lib/documents/page-cleaner';
+import {
+  isListLineText,
+  trimParagraphPreservingListIndent,
+} from '@/lib/translation/list-utils';
 import type {
   AIModelRate,
   DocumentPage,
@@ -14,8 +18,8 @@ import type {
 
 export function splitIntoParagraphs(text: string): string[] {
   return text
-    .split(/\r?\n\s*\r?\n/)
-    .map((p) => p.replace(/[ \t]+\n/g, '\n').trim())
+    .split(/\r?\n(?:[ \t]*\r?\n)+/)
+    .map((p) => trimParagraphPreservingListIndent(p.replace(/[ \t]+\n/g, '\n')))
     .filter((p) => p.length > 0);
 }
 
@@ -47,15 +51,15 @@ export function groupParagraphsIntoBlocks(
 }
 
 export function cleanTranslatedParagraphFormatting(paragraph: string): string {
-  return paragraph
+  const cleaned = paragraph
     .replace(/<\/?[a-zA-Z][^>]*>/g, '')
     .replace(/^\s*```[a-zA-Z]*\s*\n?/gm, '')
     .replace(/\n?\s*```\s*$/gm, '')
     .replace(/«[ \t]*/g, '"')
     .replace(/[ \t]*»/g, '"')
     .replace(/‹[ \t]*/g, "'")
-    .replace(/[ \t]*›/g, "'")
-    .trim();
+    .replace(/[ \t]*›/g, "'");
+  return trimParagraphPreservingListIndent(cleaned);
 }
 
 export function cleanTranslatedBlock(rawOutput: string): string[] {
@@ -255,7 +259,7 @@ function findSectionBoundaryOffset(
 }
 
 export function cleanPageArtifactsFromText(pageText: string): string {
-  const blocks = pageText.split(/\r?\n\s*\r?\n/);
+  const blocks = pageText.split(/\r?\n(?:[ \t]*\r?\n)+/);
 
   const cleaned = blocks.filter((blk, idx) => {
     const trimmed = blk.trim();
@@ -271,7 +275,7 @@ export function cleanPageArtifactsFromText(pageText: string): string {
     return true;
   });
 
-  return cleaned.join('\n\n').trim();
+  return trimParagraphPreservingListIndent(cleaned.join('\n\n'));
 }
 
 const STRUCTURAL_HEADING_PREFIX_RE =
@@ -288,7 +292,7 @@ function isImageMarkerBlock(text: string): boolean {
 }
 
 function isListLineStart(text: string): boolean {
-  return /^(?:[•●▪◦\-*]|\d+[.)])\s+/.test(text.trim());
+  return isListLineText(text);
 }
 
 function unwrapAccidentalCrossPageHeading(raw: string): string {
@@ -511,7 +515,7 @@ export function extractUnsplitRangeParagraphs(
     ) {
       const startOffset = findSectionBoundaryOffset(text, headingSection, 0);
       if (startOffset > 0) {
-        text = text.slice(startOffset).trimStart();
+        text = trimParagraphPreservingListIndent(text.slice(startOffset));
         slicedStart = true;
       }
     }
@@ -748,7 +752,9 @@ export function estimateTranslationCost(params: {
   estimatedTokensOut: number;
   estimatedCostUsd: number;
 } {
-  const selected = params.sections.filter((s) => s.selectedForTranslation);
+  const selected = params.sections.filter(
+    (s) => s.selectedForTranslation && !s.skipTranslation
+  );
   let totalChars = 0;
   let estimatedBlocks = 0;
 
@@ -845,7 +851,9 @@ function locateSelectedRawRange(
     !rawParagraph.includes('_') &&
     !rawParagraph.includes('#') &&
     !rawParagraph.includes('`') &&
-    !/^(?:[•\-]|\d+[.)])\s+/m.test(rawParagraph)
+    !/^[ \t]*(?:[•●▪▫◦○‣▸▹–\-*]|\d+[.)]|[a-zA-Z][.)]|o)\s+/m.test(
+      rawParagraph
+    )
   ) {
     const directIdx = findClosestIndex(rawParagraph, target, preferredVisibleOffset);
     if (directIdx !== -1) {
@@ -877,10 +885,21 @@ function locateSelectedRawRange(
 
       // List markers are rendered with select-none in TranslatedTextRenderer, so skip them in visibleChars
       // unless the selected text itself begins with a bullet/number marker
-      if (!/^(?:[•–\-*]|\d+[.)])\s+/.test(target)) {
-        const listMatch = rawParagraph.slice(i).match(/^(?:[•\-*]|\d+[.)])\s+/);
+      if (!/^(?:[•●▪▫◦○‣▸▹–\-*]|\d+[.)])\s+/.test(target)) {
+        const listMatch = rawParagraph
+          .slice(i)
+          .match(
+            /^[ \t]*(?:[•●▪▫◦○‣▸▹\-–*]|\d+[.)]|(?:[a-z]|[ivxlcdm]+)[.)])\s+/i
+          );
         if (listMatch) {
           i += listMatch[0].length;
+          continue;
+        }
+        const oBulletMatch = rawParagraph
+          .slice(i)
+          .match(/^[ \t]*o\s+(?=[*`]*[\p{Lu}\d"'«(“¡¿])/u);
+        if (oBulletMatch) {
+          i += oBulletMatch[0].length;
           continue;
         }
       }

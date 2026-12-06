@@ -205,8 +205,10 @@ export function AnalysisTab({
             documentType: string;
             mainTopic: string;
             bookSummary?: string;
-            methodology?: string;
             idealClient?: string;
+            problemSolved?: string;
+            readerPromise?: string;
+            methodology?: string;
             tableOfContentsText?: string;
             tocSource?: 'original' | 'generado';
           };
@@ -340,8 +342,10 @@ export function AnalysisTab({
         documentType: payload.analysis.documentType,
         mainTopic: payload.analysis.mainTopic,
         bookSummary: payload.analysis.bookSummary,
-        methodology: payload.analysis.methodology,
         idealClient: payload.analysis.idealClient,
+        problemSolved: payload.analysis.problemSolved,
+        readerPromise: payload.analysis.readerPromise,
+        methodology: payload.analysis.methodology,
         tableOfContentsText: buildTocTextFromSections(newSections),
         tocSource: payload.analysis.tocSource,
         draftSections: newSections,
@@ -614,7 +618,7 @@ export function AnalysisTab({
               Análisis del documento con IA
             </h2>
             <p className="text-xs text-[var(--text-muted)] mt-0.5">
-              Extrae metadatos, resumen ejecutivo, método, cliente ideal e índice por capítulos.
+              Extrae metadatos, resumen ejecutivo, persona, problema, promesa, solución e índice por capítulos.
             </p>
           </div>
           <Button
@@ -807,13 +811,13 @@ export function AnalysisTab({
             <FileSearch className="w-8 h-8 mx-auto mb-2 opacity-60" />
             <p>
               Pulsa &ldquo;Analizar estructura&rdquo; para obtener el resumen general del libro,
-              el cliente ideal, el método y su índice por capítulos.
+              persona, problema, promesa, solución y su índice por capítulos.
             </p>
           </CardBody>
         </Card>
       ) : (
         <>
-          {/* Resumen general del libro (debajo de metadata, antes del índice) */}
+          {/* Resumen general del libro y 4 tarjetas estratégicas (antes del índice) */}
           {analysis && (
             <Card>
               <CardHeader>
@@ -824,52 +828,85 @@ export function AnalysisTab({
                       Resumen general del libro
                     </h3>
                     <p className="text-xs text-[var(--text-muted)] mt-0.5">
-                      Qué es, por qué importa, problema y solución, método y audiencia ideal.
+                      Visión general del libro y sus cuatro pilares: persona, problema, promesa y solución.
                     </p>
                   </div>
                 </div>
               </CardHeader>
               <CardBody className="space-y-4 text-sm">
-                {analysis.bookSummary || analysis.methodology || analysis.idealClient ? (
+                {analysis.bookSummary ||
+                analysis.idealClient ||
+                analysis.problemSolved ||
+                analysis.readerPromise ||
+                analysis.methodology ? (
                   <>
                     {analysis.bookSummary && (
                       <div className="space-y-1">
                         <h4 className="text-xs font-semibold uppercase tracking-wide text-[var(--text-muted)]">
-                          De qué trata, por qué importa y qué problema resuelve
+                          De qué trata y resumen general del libro
                         </h4>
                         <p className="text-[var(--text)] whitespace-pre-line leading-relaxed">
                           {analysis.bookSummary}
                         </p>
                       </div>
                     )}
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2 border-t border-[var(--border)]">
-                      {analysis.methodology && (
-                        <div className="p-3.5 rounded-[6px] bg-[var(--surface-secondary)] border border-[var(--border)] space-y-1">
-                          <h4 className="text-xs font-semibold uppercase tracking-wide text-[var(--text-muted)]">
-                            Método o mecanismo del libro
-                          </h4>
-                          <p className="text-sm text-[var(--text)] whitespace-pre-line leading-relaxed">
-                            {analysis.methodology}
-                          </p>
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-3 border-t border-[var(--border)]">
+                      {[
+                        {
+                          key: 'persona',
+                          tag: 'PERSONA',
+                          title: 'Cliente ideal y perfiles que se benefician',
+                          value: analysis.idealClient,
+                        },
+                        {
+                          key: 'problema',
+                          tag: 'PROBLEMA',
+                          title: 'Problema principal y secundarios que se resuelven',
+                          value: analysis.problemSolved,
+                        },
+                        {
+                          key: 'promesa',
+                          tag: 'PROMESA',
+                          title: 'Resultado o transformación que logra el lector',
+                          value: analysis.readerPromise,
+                        },
+                        {
+                          key: 'solucion',
+                          tag: 'SOLUCIÓN',
+                          title: 'Método o mecanismo del libro',
+                          value: analysis.methodology,
+                        },
+                      ].map((item) => (
+                        <div
+                          key={item.key}
+                          className="p-3.5 rounded-[6px] bg-[var(--surface-secondary)] border border-[var(--border)] space-y-1.5"
+                        >
+                          <div>
+                            <span className="text-[11px] font-bold uppercase tracking-wider text-[var(--primary)] block">
+                              {item.tag}
+                            </span>
+                            <h4 className="text-xs font-semibold text-[var(--text)] mt-0.5">
+                              {item.title}
+                            </h4>
+                          </div>
+                          {item.value ? (
+                            <p className="text-sm text-[var(--text)] whitespace-pre-line leading-relaxed">
+                              {item.value}
+                            </p>
+                          ) : (
+                            <p className="text-xs italic text-[var(--text-muted)]">
+                              No disponible en este análisis anterior. Pulsa &laquo;Re-analizar estructura&raquo; para generarlo.
+                            </p>
+                          )}
                         </div>
-                      )}
-                      {analysis.idealClient && (
-                        <div className="p-3.5 rounded-[6px] bg-[var(--surface-secondary)] border border-[var(--border)] space-y-1">
-                          <h4 className="text-xs font-semibold uppercase tracking-wide text-[var(--text-muted)]">
-                            Cliente ideal y perfiles que se benefician
-                          </h4>
-                          <p className="text-sm text-[var(--text)] whitespace-pre-line leading-relaxed">
-                            {analysis.idealClient}
-                          </p>
-                        </div>
-                      )}
+                      ))}
                     </div>
                   </>
                 ) : (
                   <p className="text-xs text-[var(--text-muted)]">
                     Este documento fue analizado con la versión anterior. Pulsa
                     &ldquo;Re-analizar estructura&rdquo; para generar el resumen ejecutivo
-                    completo, método, cliente ideal e índice textual.
+                    completo, persona, problema, promesa, solución e índice textual.
                   </p>
                 )}
               </CardBody>

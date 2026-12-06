@@ -6,6 +6,11 @@ import {
   isStandalonePageNumberLine,
   normalizeMarginLineKey,
 } from '@/lib/documents/page-cleaner';
+import {
+  formatListItemLine,
+  isListLineText,
+  trimParagraphPreservingListIndent,
+} from '@/lib/translation/list-utils';
 import type { DocumentPage, FileFormat, PageTextSpan } from '@/lib/types/domain';
 
 export interface ParsedDocumentPayload {
@@ -29,6 +34,42 @@ function normalizeMarkdownText(raw: string): string {
   const lines = raw.replace(/\r\n/g, '\n').split('\n');
   const out: string[] = [];
   let imageCounter = 0;
+  const mdIndentStack: number[] = [];
+
+  const resolveMdLevel = (ws: string): number => {
+    let width = 0;
+    for (let k = 0; k < ws.length; k += 1) {
+      width += ws[k] === '\t' ? 2 : 1;
+    }
+    if (mdIndentStack.length === 0) {
+      mdIndentStack.push(width);
+      return 0;
+    }
+    if (width > mdIndentStack[mdIndentStack.length - 1] + 1) {
+      mdIndentStack.push(width);
+      return mdIndentStack.length - 1;
+    }
+    let bestIdx = 0;
+    let bestDist = Infinity;
+    for (let idx = 0; idx < mdIndentStack.length; idx += 1) {
+      const dist = Math.abs(width - mdIndentStack[idx]);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestIdx = idx;
+      }
+    }
+    if (bestDist <= 1) {
+      mdIndentStack.length = bestIdx + 1;
+      return bestIdx;
+    }
+    if (width < mdIndentStack[0]) {
+      mdIndentStack.length = 0;
+      mdIndentStack.push(width);
+      return 0;
+    }
+    mdIndentStack.push(width);
+    return mdIndentStack.length - 1;
+  };
 
   for (let i = 0; i < lines.length; i += 1) {
     let line = lines[i];
@@ -42,6 +83,7 @@ function normalizeMarkdownText(raw: string): string {
 
     // Separate markdown headings with surrounding blank lines
     if (/^\s*#{1,6}\s+/.test(line)) {
+      mdIndentStack.length = 0;
       if (out.length > 0 && out[out.length - 1].trim() !== '') {
         out.push('');
       }
@@ -50,16 +92,34 @@ function normalizeMarkdownText(raw: string): string {
       continue;
     }
 
-    // Convert * or - bullets to •
-    line = line.replace(/^(\s*)[*-]\s+/, '$1• ');
+    const mdBullet = line.match(/^([ \t]*)([*+\-•●▪▫◦○])\s+(.+)$/);
+    if (mdBullet) {
+      const level = resolveMdLevel(mdBullet[1]);
+      out.push(formatListItemLine(level, mdBullet[3]));
+      continue;
+    }
 
+    const mdNumbered = line.match(/^([ \t]*)(\d+[.)])\s+(.+)$/);
+    if (mdNumbered) {
+      const level = resolveMdLevel(mdNumbered[1]);
+      out.push(
+        formatListItemLine(level, mdNumbered[3], {
+          listType: 'numbered',
+          numberedMarker: mdNumbered[2],
+        })
+      );
+      continue;
+    }
+
+    if (line.trim()) {
+      mdIndentStack.length = 0;
+    }
     out.push(line);
   }
 
-  return out
-    .join('\n')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
+  return trimParagraphPreservingListIndent(
+    out.join('\n').replace(/\n{3,}/g, '\n\n')
+  );
 }
 
 function splitPlainTextIntoVirtualPages(
@@ -71,8 +131,8 @@ function splitPlainTextIntoVirtualPages(
   }
 
   const paragraphs = normalizedText
-    .split(/\n\s*\n/)
-    .map((p) => p.trim())
+    .split(/\n(?:[ \t]*\n)+/)
+    .map((p) => trimParagraphPreservingListIndent(p))
     .filter(Boolean);
 
   const pages: DocumentPage[] = [];
@@ -123,10 +183,13 @@ async function readPdfFile(file: File): Promise<ParsedDocumentPayload> {
     y: number;
     text: string;
     plainText: string;
+    startX: number;
     endX: number;
     fontSize: number;
     bold: boolean;
     italic: boolean;
+    hasTabAfterFirstToken: boolean;
+    firstTokenText: string;
   };
   type RawExtractedPage = {
     pageNumber: number;
@@ -464,16 +527,17 @@ async function readPdfFile(file: File): Promise<ParsedDocumentPayload> {
         .trim();
     };
 
+    const normalizeLeadingPdfGlyphs = (raw: string): string =>
+      raw
+        .replace(/^(\*{0,3})[\uf0b7\uf09f\u2022\u25cf](\*{0,3})(\s+)/, '$1•$2$3')
+        .replace(/^(\*{0,3})[\uf06f\uf0a1\u25e6\u25cb\u25ab](\*{0,3})(\s+)/, '$1◦$2$3')
+        .replace(
+          /^(\*{0,3})[\uf0a7\uf06e\uf076\uf0d8\u25aa\u25a0\u25fe\u2023\u25b8\u25b9](\*{0,3})(\s+)/,
+          '$1▪$2$3'
+        );
+
     // Group items into visual lines by vertical y proximity
-    const lines: Array<{
-      y: number;
-      text: string;
-      plainText: string;
-      endX: number;
-      fontSize: number;
-      bold: boolean;
-      italic: boolean;
-    }> = [];
+    const lines: ExtractedLine[] = [];
     let currentLineItems: PositionedItem[] = [];
 
     const flushLine = () => {
@@ -510,9 +574,33 @@ async function readPdfFile(file: File): Promise<ParsedDocumentPayload> {
         prevItem = item;
       }
 
-      const plainTrimmed = plainLine.replace(/\s+/g, ' ').trim();
-      const formattedTrimmed = formatStyledSegments(segments);
+      const plainTrimmed = normalizeLeadingPdfGlyphs(
+        plainLine.replace(/\s+/g, ' ').trim()
+      );
+      const formattedTrimmed = normalizeLeadingPdfGlyphs(
+        formatStyledSegments(segments)
+      );
       if (plainTrimmed && formattedTrimmed) {
+        const nonEmptyItems = currentLineItems.filter((it) => it.str.trim().length > 0);
+        const firstVisible = nonEmptyItems[0] ?? currentLineItems[0];
+        const secondVisible = nonEmptyItems[1];
+        const firstTokenText = firstVisible?.str.trim() ?? '';
+        const firstWidth =
+          firstVisible && firstVisible.width > 0
+            ? firstVisible.width
+            : firstTokenText.length * (firstVisible?.fontSize ?? 12) * 0.45;
+        const gapAfterFirst =
+          firstVisible && secondVisible
+            ? secondVisible.x - (firstVisible.x + firstWidth)
+            : 0;
+        const hasInternalTabSpaces = /^[o•●▪▫◦○‣▸▹\-–]\s{2,}/.test(
+          firstVisible?.str.trimStart() ?? ''
+        );
+        const hasTabAfterFirstToken =
+          hasInternalTabSpaces ||
+          (firstTokenText.length <= 3 &&
+            gapAfterFirst > (firstVisible?.fontSize ?? 12) * 0.55);
+
         const avgFontSize = Math.round(
           currentLineItems.reduce((acc, it) => acc + it.fontSize, 0) / currentLineItems.length
         );
@@ -524,10 +612,13 @@ async function readPdfFile(file: File): Promise<ParsedDocumentPayload> {
           y: currentLineItems[0].y,
           text: formattedTrimmed,
           plainText: plainTrimmed,
+          startX: firstVisible ? firstVisible.x : currentLineItems[0].x,
           endX: prevEndX,
           fontSize: avgFontSize,
           bold: boldRatio >= 0.5,
           italic: italicRatio >= 0.5,
+          hasTabAfterFirstToken,
+          firstTokenText,
         });
       }
       currentLineItems = [];
@@ -614,8 +705,30 @@ async function readPdfFile(file: File): Promise<ParsedDocumentPayload> {
       }
     }
 
+    // Estimate typical left margin across the page to detect indented list levels
+    const candidateBodyStartX = filteredLines
+      .filter((l) => l.plainText.length >= 12)
+      .map((l) => l.startX)
+      .sort((a, b) => a - b);
+    const bodyLeftX =
+      candidateBodyStartX.length > 0
+        ? candidateBodyStartX[
+            Math.min(
+              candidateBodyStartX.length - 1,
+              Math.floor(candidateBodyStartX.length * 0.15)
+            )
+          ]
+        : 54;
+
+    const isExplicitListPlain = (plain: string) =>
+      /^(?:[•●▪▫◦○‣▸▹–-]|\*\s+|\d+[.)]\s+)/.test(plain);
+
     for (const line of filteredLines) {
-      const isList = /^(?:[•●▪◦–-]|\d+[.)])\s+/.test(line.plainText);
+      const looksLikeSubBulletO =
+        /^o\s+[\p{Lu}\d"'«(“¡¿]/u.test(line.plainText) &&
+        (line.hasTabAfterFirstToken ||
+          line.startX > bodyLeftX + line.fontSize * 0.75);
+      const isList = isExplicitListPlain(line.plainText) || looksLikeSubBulletO;
       const startsLowerOrContinuation = /^[\p{Ll},;:)\]}»”]/u.test(
         line.plainText
       );
@@ -647,18 +760,150 @@ async function readPdfFile(file: File): Promise<ParsedDocumentPayload> {
     const spans: PageTextSpan[] = [];
     let currentParaLines: string[] = [];
     let currentParaTopY = filteredLines[0]?.y ?? 0;
+    const activeIndentStack: number[] = [];
+    let lastPdfListLevel: number | null = null;
+    let lastPdfListGlyph: string | null = null;
+    let prevLineWasList = false;
 
     const flushParagraph = () => {
       if (currentParaLines.length === 0) return;
       pageBlocks.push({
         y: currentParaTopY,
-        text: currentParaLines.join('\n').trim(),
+        text: trimParagraphPreservingListIndent(currentParaLines.join('\n')),
       });
       currentParaLines = [];
     };
 
-    const isListStart = (plain: string) =>
-      /^(?:[•●▪◦–-]|\d+[.)])\s+/.test(plain);
+    const resolvePdfListLevel = (x: number, fontSize: number, rawGlyph: string): number => {
+      const tol = Math.max(5, fontSize * 0.45);
+      let level = 0;
+
+      if (activeIndentStack.length === 0) {
+        activeIndentStack.push(x);
+        level = 0;
+      } else {
+        const top = activeIndentStack[activeIndentStack.length - 1];
+        if (x > top + tol) {
+          activeIndentStack.push(x);
+          level = activeIndentStack.length - 1;
+        } else {
+          let bestIdx = -1;
+          let bestDist = Infinity;
+          for (let i = 0; i < activeIndentStack.length; i += 1) {
+            const dist = Math.abs(x - activeIndentStack[i]);
+            if (dist <= tol && dist < bestDist) {
+              bestDist = dist;
+              bestIdx = i;
+            }
+          }
+
+          if (bestIdx !== -1) {
+            activeIndentStack.length = bestIdx + 1;
+            level = bestIdx;
+          } else if (x < activeIndentStack[0] - tol) {
+            activeIndentStack.length = 0;
+            activeIndentStack.push(x);
+            level = 0;
+          } else {
+            let placed = false;
+            for (let i = 0; i < activeIndentStack.length; i += 1) {
+              if (x <= activeIndentStack[i] + tol) {
+                activeIndentStack[i] = x;
+                activeIndentStack.length = i + 1;
+                level = i;
+                placed = true;
+                break;
+              }
+            }
+            if (!placed) {
+              activeIndentStack.push(x);
+              level = activeIndentStack.length - 1;
+            }
+          }
+        }
+      }
+
+      // If X barely differed or only 1 stop was anchored while glyph changed to a deeper sub-bullet
+      if (level === 0 && (rawGlyph === '◦' || rawGlyph === '○' || rawGlyph === 'o')) {
+        if (lastPdfListLevel !== null) {
+          level = lastPdfListGlyph === '•' || lastPdfListGlyph === '●'
+            ? Math.max(1, lastPdfListLevel + 1)
+            : Math.max(1, lastPdfListLevel);
+        } else if (x > bodyLeftX + fontSize * 1.4) {
+          level = 1;
+        }
+      } else if (
+        (rawGlyph === '▪' || rawGlyph === '▫' || rawGlyph === '‣') &&
+        lastPdfListLevel !== null &&
+        level <= lastPdfListLevel &&
+        (lastPdfListGlyph === '◦' || lastPdfListGlyph === '○' || lastPdfListGlyph === 'o')
+      ) {
+        level = Math.max(2, lastPdfListLevel + 1);
+      }
+
+      lastPdfListLevel = level;
+      lastPdfListGlyph = rawGlyph;
+      return level;
+    };
+
+    const parsePdfListLine = (line: ExtractedLine): string | null => {
+      const plain = line.plainText;
+
+      const explicitBullet = line.text.match(
+        /^(?:\*{1,3}\s*)?([•●▪▫◦○‣▸▹–-]|\*)(?:\*{1,3})?\s+(.+)$/
+      );
+      if (explicitBullet) {
+        const rawGlyph = explicitBullet[1];
+        const body = explicitBullet[2].trimStart();
+        const level = resolvePdfListLevel(line.startX, line.fontSize, rawGlyph);
+        if ((rawGlyph === '-' || rawGlyph === '–') && level === 0) {
+          return `- ${body}`;
+        }
+        return formatListItemLine(level, body);
+      }
+
+      const numberedMatch = line.text.match(
+        /^(?:\*{1,3})?(\d+[.)])(?:\*{1,3})?\s+(.+)$/
+      );
+      if (numberedMatch) {
+        const level = resolvePdfListLevel(line.startX, line.fontSize, numberedMatch[1]);
+        return formatListItemLine(level, numberedMatch[2].trimStart(), {
+          listType: 'numbered',
+          numberedMarker: numberedMatch[1],
+        });
+      }
+
+      const indentedLettered = line.text.match(
+        /^(?:\*{1,3})?([a-z]|[ivxlcdm]+)([.)])(?:\*{1,3})?\s+(.+)$/i
+      );
+      if (
+        indentedLettered &&
+        (activeIndentStack.length > 0 || line.startX > bodyLeftX + line.fontSize * 0.8)
+      ) {
+        const marker = `${indentedLettered[1]}${indentedLettered[2]}`;
+        const level = Math.max(1, resolvePdfListLevel(line.startX, line.fontSize, marker));
+        return formatListItemLine(level, indentedLettered[3].trimStart(), {
+          listType: 'numbered',
+          numberedMarker: marker,
+        });
+      }
+
+      const oBullet = line.text.match(/^(?:\*{1,3})?o(?:\*{1,3})?\s+(.+)$/);
+      if (oBullet) {
+        const bodyPlain = plain.replace(/^o\s+/, '');
+        const startsLikeListBody = /^[\p{Lu}\d"'«(“¡¿]/u.test(bodyPlain);
+        const hasLayoutCue =
+          line.hasTabAfterFirstToken ||
+          line.startX > bodyLeftX + line.fontSize * 0.75 ||
+          activeIndentStack.length > 0;
+        if (startsLikeListBody && hasLayoutCue) {
+          const level = Math.max(1, resolvePdfListLevel(line.startX, line.fontSize, 'o'));
+          return formatListItemLine(level, oBullet[1].trimStart());
+        }
+      }
+
+      return null;
+    };
 
     for (let idx = 0; idx < filteredLines.length; idx += 1) {
       const line = filteredLines[idx];
@@ -669,26 +914,39 @@ async function readPdfFile(file: File): Promise<ParsedDocumentPayload> {
         italic: line.italic,
       });
 
-      const normalizedLine = line.text.replace(/^(\*{1,3})?[●▪◦]\s+/, '$1• ');
+      const formattedListLine = parsePdfListLine(line);
+      const startsList = formattedListLine !== null;
+      const normalizedLine = formattedListLine ?? line.text;
 
       if (idx === 0) {
         currentParaTopY = line.y;
         currentParaLines.push(normalizedLine);
+        prevLineWasList = startsList;
         continue;
       }
 
       const prev = filteredLines[idx - 1];
       const gap = Math.abs(prev.y - line.y);
       const paragraphThreshold = Math.max(prev.fontSize, line.fontSize) * 1.55;
-      const startsList = isListStart(line.plainText);
-      const prevWasList = isListStart(prev.plainText);
       const prevWasStandaloneHeading =
         prev.bold &&
-        !prevWasList &&
+        !prevLineWasList &&
         !/^[\p{Ll},;:)\]}»”]/u.test(prev.plainText) &&
         prev.plainText.length < 100 &&
         !/[.,;:!?]$/.test(prev.plainText) &&
         !line.bold;
+
+      if (!startsList) {
+        const isHeadingLine = /^#{1,6}\s+/.test(line.text);
+        const breaksListByMargin =
+          gap > paragraphThreshold &&
+          line.startX <= (activeIndentStack[0] ?? bodyLeftX) + line.fontSize * 0.45;
+        if (isHeadingLine || prevWasStandaloneHeading || breaksListByMargin) {
+          activeIndentStack.length = 0;
+          lastPdfListLevel = null;
+          lastPdfListGlyph = null;
+        }
+      }
 
       if (gap > paragraphThreshold || startsList || prevWasStandaloneHeading) {
         flushParagraph();
@@ -700,7 +958,7 @@ async function readPdfFile(file: File): Promise<ParsedDocumentPayload> {
           prev.endX < rawPage.maxLineRightX - prev.fontSize * 5.5;
         const styleTransition =
           Math.abs(prev.fontSize - line.fontSize) >= 1.5 ||
-          (!prevWasList &&
+          (!prevLineWasList &&
             prev.bold &&
             prev.plainText.length < 90 &&
             !/^[\p{Ll},;:)\]}»”]/u.test(prev.plainText) &&
@@ -712,6 +970,8 @@ async function readPdfFile(file: File): Promise<ParsedDocumentPayload> {
           currentParaLines[lastIdx] = `${currentParaLines[lastIdx]} ${normalizedLine}`;
         }
       }
+
+      prevLineWasList = startsList;
     }
     flushParagraph();
 
@@ -720,11 +980,12 @@ async function readPdfFile(file: File): Promise<ParsedDocumentPayload> {
     }
     pageBlocks.sort((a, b) => b.y - a.y);
 
-    const pageText = pageBlocks
-      .map((b) => b.text)
-      .filter(Boolean)
-      .join('\n\n')
-      .trim();
+    const pageText = trimParagraphPreservingListIndent(
+      pageBlocks
+        .map((b) => b.text)
+        .filter(Boolean)
+        .join('\n\n')
+    );
     totalTextChars += pageText.length;
 
     pages.push({
@@ -799,7 +1060,8 @@ function wrapInlineFormat(text: string, marker: '***' | '**' | '*'): string {
 
 function serializeHtmlInline(
   node: Node,
-  imageCounterRef: { count: number }
+  imageCounterRef: { count: number },
+  skipNestedLists = false
 ): string {
   if (node.nodeType === 3) {
     return (node.textContent ?? '').replace(/\s+/g, ' ');
@@ -807,6 +1069,9 @@ function serializeHtmlInline(
   if (node.nodeType !== 1) return '';
   const el = node as Element;
   const tag = el.tagName.toUpperCase();
+  if (skipNestedLists && (tag === 'UL' || tag === 'OL')) {
+    return '';
+  }
   if (tag === 'BR') return '\n';
   if (tag === 'IMG' || tag === 'SVG') {
     imageCounterRef.count += 1;
@@ -816,7 +1081,7 @@ function serializeHtmlInline(
       : `\n\n[Imagen ${imageCounterRef.count}]\n\n`;
   }
   const inner = Array.from(el.childNodes)
-    .map((child) => serializeHtmlInline(child, imageCounterRef))
+    .map((child) => serializeHtmlInline(child, imageCounterRef, skipNestedLists))
     .join('');
   if (tag === 'B' || tag === 'STRONG') {
     return wrapInlineFormat(inner, '**');
@@ -825,6 +1090,19 @@ function serializeHtmlInline(
     return wrapInlineFormat(inner, '*');
   }
   return inner;
+}
+
+function collectNestedHtmlLists(root: Element): Element[] {
+  const out: Element[] = [];
+  for (const child of Array.from(root.children)) {
+    const tag = child.tagName.toUpperCase();
+    if (tag === 'UL' || tag === 'OL') {
+      out.push(child);
+    } else {
+      out.push(...collectNestedHtmlLists(child));
+    }
+  }
+  return out;
 }
 
 function extractTextFromHtmlString(
@@ -864,17 +1142,29 @@ function extractTextFromHtmlString(
       .join('\n')
       .trim();
 
-  const walk = (node: Element) => {
+  const walk = (node: Element, listDepth = 0) => {
     const tag = node.tagName.toUpperCase();
     if (tag === 'UL' || tag === 'OL') {
       const items = Array.from(node.children).filter(
         (c) => c.tagName.toUpperCase() === 'LI'
       );
       items.forEach((li, idx) => {
-        const text = cleanBlock(serializeHtmlInline(li, imageCounterRef));
-        if (text) {
-          const prefix = tag === 'OL' ? `${idx + 1}. ` : '• ';
-          lines.push(`${prefix}${text}`);
+        const ownText = cleanBlock(
+          serializeHtmlInline(li, imageCounterRef, true)
+        );
+        if (ownText) {
+          lines.push(
+            tag === 'OL'
+              ? formatListItemLine(listDepth, ownText, {
+                  listType: 'numbered',
+                  numberedMarker: `${idx + 1}.`,
+                })
+              : formatListItemLine(listDepth, ownText)
+          );
+        }
+        const nestedLists = collectNestedHtmlLists(li);
+        for (const nested of nestedLists) {
+          walk(nested, listDepth + 1);
         }
       });
       return;
@@ -897,7 +1187,7 @@ function extractTextFromHtmlString(
       else if (tag === 'H2') lines.push(`## ${text}`);
       else if (tag === 'H3' || tag === 'H4' || tag === 'H5' || tag === 'H6')
         lines.push(`### ${text}`);
-      else if (tag === 'LI') lines.push(`• ${text}`);
+      else if (tag === 'LI') lines.push(formatListItemLine(listDepth, text));
       else lines.push(text);
       return;
     }
@@ -910,12 +1200,12 @@ function extractTextFromHtmlString(
     }
 
     for (const child of childElements) {
-      walk(child);
+      walk(child, listDepth);
     }
   };
 
   for (const child of Array.from(body.children)) {
-    walk(child);
+    walk(child, 0);
   }
 
   if (lines.length === 0) {
@@ -923,7 +1213,9 @@ function extractTextFromHtmlString(
     return fallback;
   }
 
-  return lines.join('\n\n').replace(/\n{3,}/g, '\n\n').trim();
+  return trimParagraphPreservingListIndent(
+    lines.join('\n\n').replace(/\n{3,}/g, '\n\n')
+  );
 }
 
 export async function parseDocxArrayBuffer(
@@ -954,6 +1246,98 @@ export async function parseDocxArrayBuffer(
     }
   }
 
+  // Read optional word/numbering.xml to resolve list formats per (numId, ilvl)
+  const abstractNumFormats = new Map<string, Map<number, string>>();
+  const numIdToAbstractId = new Map<string, string>();
+  const numberingFile = zip.file('word/numbering.xml');
+  if (numberingFile) {
+    try {
+      const numDoc = parseXmlDocument(await numberingFile.async('string'));
+      for (const absEl of getElementsByLocalName(numDoc, 'abstractNum')) {
+        const absId =
+          absEl.getAttribute('w:abstractNumId') ||
+          absEl.getAttribute('abstractNumId') ||
+          '';
+        if (!absId) continue;
+        const lvlMap = new Map<number, string>();
+        for (const lvlEl of getElementsByLocalName(absEl, 'lvl')) {
+          const ilvlRaw =
+            lvlEl.getAttribute('w:ilvl') || lvlEl.getAttribute('ilvl') || '0';
+          const ilvl = Math.max(0, parseInt(ilvlRaw, 10) || 0);
+          const numFmtEl = getElementsByLocalName(lvlEl, 'numFmt')[0];
+          const numFmt = (
+            numFmtEl?.getAttribute('w:val') ||
+            numFmtEl?.getAttribute('val') ||
+            'bullet'
+          ).toLowerCase();
+          lvlMap.set(ilvl, numFmt);
+        }
+        abstractNumFormats.set(absId, lvlMap);
+      }
+      for (const numEl of getElementsByLocalName(numDoc, 'num')) {
+        const numId =
+          numEl.getAttribute('w:numId') || numEl.getAttribute('numId') || '';
+        const absRefEl = getElementsByLocalName(numEl, 'abstractNumId')[0];
+        const absId =
+          absRefEl?.getAttribute('w:val') ||
+          absRefEl?.getAttribute('val') ||
+          '';
+        if (numId && absId) {
+          numIdToAbstractId.set(numId, absId);
+        }
+      }
+    } catch {
+      // ignore malformed optional numbering.xml
+    }
+  }
+
+  const toRoman = (num: number, upper: boolean): string => {
+    const table: Array<[number, string]> = [
+      [1000, 'm'],
+      [900, 'cm'],
+      [500, 'd'],
+      [400, 'cd'],
+      [100, 'c'],
+      [90, 'xc'],
+      [50, 'l'],
+      [40, 'xl'],
+      [10, 'x'],
+      [9, 'ix'],
+      [5, 'v'],
+      [4, 'iv'],
+      [1, 'i'],
+    ];
+    let n = Math.max(1, num);
+    let res = '';
+    for (const [val, sym] of table) {
+      while (n >= val) {
+        res += sym;
+        n -= val;
+      }
+    }
+    return upper ? res.toUpperCase() : res;
+  };
+
+  const toAlpha = (num: number, upper: boolean): string => {
+    let n = Math.max(1, num);
+    let res = '';
+    while (n > 0) {
+      n -= 1;
+      res = String.fromCharCode((upper ? 65 : 97) + (n % 26)) + res;
+      n = Math.floor(n / 26);
+    }
+    return res;
+  };
+
+  const formatOrderedCounter = (numFmt: string, count: number): string => {
+    if (numFmt === 'lowerletter') return `${toAlpha(count, false)})`;
+    if (numFmt === 'upperletter') return `${toAlpha(count, true)}.`;
+    if (numFmt === 'lowerroman') return `${toRoman(count, false)}.`;
+    if (numFmt === 'upperroman') return `${toRoman(count, true)}.`;
+    return `${count}.`;
+  };
+
+  const docxListCounters = new Map<string, Map<number, number>>();
   const paragraphs: string[] = [];
   const pElements = getElementsByLocalName(xmlDoc, 'p');
   let imageCounter = 0;
@@ -986,7 +1370,22 @@ export async function parseDocxArrayBuffer(
       headingPrefix = '### ';
     }
 
-    const isListParagraph = getElementsByLocalName(pEl, 'numPr').length > 0;
+    const numPrEl = getElementsByLocalName(pEl, 'numPr')[0];
+    const isListParagraph = Boolean(numPrEl);
+    let docxListLevel = 0;
+    let docxNumId = 'default';
+    if (numPrEl) {
+      const ilvlEl = getElementsByLocalName(numPrEl, 'ilvl')[0];
+      const ilvlRaw =
+        ilvlEl?.getAttribute('w:val') || ilvlEl?.getAttribute('val') || '0';
+      docxListLevel = Math.max(0, parseInt(ilvlRaw, 10) || 0);
+      const numIdEl = getElementsByLocalName(numPrEl, 'numId')[0];
+      docxNumId =
+        numIdEl?.getAttribute('w:val') ||
+        numIdEl?.getAttribute('val') ||
+        'default';
+    }
+
     const runSegments: Array<{ text: string; bold: boolean; italic: boolean }> = [];
 
     const childNodes = Array.from(pEl.childNodes).filter(
@@ -1033,7 +1432,7 @@ export async function parseDocxArrayBuffer(
       }
     }
 
-    const formatted = runSegments
+    const rawFormatted = runSegments
       .map((seg) => {
         if (!seg.bold && !seg.italic) return seg.text;
         return seg.text
@@ -1046,27 +1445,71 @@ export async function parseDocxArrayBuffer(
           })
           .join('\n');
       })
-      .join('')
-      .split('\n')
-      .map((l) => l.replace(/[ \t]+/g, ' ').trim())
-      .join('\n')
-      .trim();
+      .join('');
+
+    const formatted = isListParagraph
+      ? rawFormatted
+          .split('\n')
+          .map((l) => l.replace(/[ \t]+/g, ' ').trim())
+          .join('\n')
+          .trim()
+      : trimParagraphPreservingListIndent(
+          rawFormatted
+            .split('\n')
+            .map((l) => {
+              const lead = l.match(/^[ \t]*/)?.[0] ?? '';
+              const body = l.slice(lead.length).replace(/[ \t]+/g, ' ').trimEnd();
+              const combined = `${lead.replace(/\t/g, '  ')}${body}`;
+              return isListLineText(combined) ? combined : body.trim();
+            })
+            .join('\n')
+        );
 
     if (formatted) {
       if (headingPrefix) {
-        paragraphs.push(`${headingPrefix}${formatted}`);
+        paragraphs.push(`${headingPrefix}${formatted.trim()}`);
       } else if (
         isListParagraph &&
-        !/^(?:[•\-*]|\d+[.)])\s+/.test(formatted)
+        !/^(?:[•●▪▫◦○‣▸▹\-*]|\d+[.)])\s+/.test(formatted)
       ) {
-        paragraphs.push(`• ${formatted}`);
+        const absId = numIdToAbstractId.get(docxNumId);
+        const numFmt =
+          (absId ? abstractNumFormats.get(absId)?.get(docxListLevel) : undefined) ??
+          'bullet';
+        const isOrdered =
+          numFmt === 'decimal' ||
+          numFmt === 'lowerletter' ||
+          numFmt === 'upperletter' ||
+          numFmt === 'lowerroman' ||
+          numFmt === 'upperroman';
+
+        if (isOrdered) {
+          const lvlCounters =
+            docxListCounters.get(docxNumId) ?? new Map<number, number>();
+          const nextCount = (lvlCounters.get(docxListLevel) ?? 0) + 1;
+          lvlCounters.set(docxListLevel, nextCount);
+          for (const k of Array.from(lvlCounters.keys())) {
+            if (k > docxListLevel) lvlCounters.delete(k);
+          }
+          docxListCounters.set(docxNumId, lvlCounters);
+          paragraphs.push(
+            formatListItemLine(docxListLevel, formatted, {
+              listType: 'numbered',
+              numberedMarker: formatOrderedCounter(numFmt, nextCount),
+            })
+          );
+        } else {
+          paragraphs.push(formatListItemLine(docxListLevel, formatted));
+        }
       } else {
         paragraphs.push(formatted);
       }
     }
   }
 
-  const normalized = paragraphs.join('\n\n').replace(/\n{3,}/g, '\n\n').trim();
+  const normalized = trimParagraphPreservingListIndent(
+    paragraphs.join('\n\n').replace(/\n{3,}/g, '\n\n')
+  );
   const pages = splitPlainTextIntoVirtualPages(normalized, 3000);
   if (pages.length === 0) {
     throw new Error('El documento Word (.docx) no contiene texto extraíble.');
@@ -1292,7 +1735,7 @@ export function extractCandidateHeadings(
 
     for (const line of lines) {
       if (/^\[Imagen\s+\d+/i.test(line)) continue;
-      if (/^(?:[•●▪◦–-]|\*\s+)/.test(line)) continue;
+      if (/^(?:[•●▪▫◦○‣▸▹–-]|\*\s+)/.test(line)) continue;
 
       const isH1 = /^#\s+/.test(line);
       const isH2 = /^##\s+/.test(line);

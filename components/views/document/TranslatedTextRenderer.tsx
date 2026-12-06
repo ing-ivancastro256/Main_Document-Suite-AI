@@ -7,6 +7,10 @@ import {
   type InlineTextSpan,
 } from '@/lib/guion-yt/export';
 import { formatHeadingWithLevelPrefix } from '@/lib/pdf/export-pdf';
+import {
+  parseSectionLines,
+  type ParsedDocumentLine,
+} from '@/lib/translation/list-utils';
 import { cn } from '@/lib/utils';
 
 function renderInlineSpans(spans: InlineTextSpan[], keyPrefix: string) {
@@ -36,12 +40,23 @@ const SCREEN_HEADING_CLASSES: Record<1 | 2 | 3 | 4, string> = {
   4: 'text-[14px] leading-[1.5] font-bold text-[var(--primary)] pt-1.5',
 };
 
+const LIST_LEVEL_PADDING_CLASSES = [
+  'pl-1.5',
+  'pl-7',
+  'pl-12',
+  'pl-[68px]',
+  'pl-[88px]',
+  'pl-[108px]',
+  'pl-[128px]',
+  'pl-[148px]',
+] as const;
+
 function isStandaloneBoldHeading(
   trimmed: string,
   isFirstLineOfFirstPara: boolean
 ): { text: string; level: 1 | 2; sizeClass: string } | null {
   if (!trimmed || trimmed.length > 160) return null;
-  if (/^(?:[•*\-]|\d+[.)])\s+/.test(trimmed)) return null;
+  if (/^(?:[•●▪▫◦○‣▸▹–*\-]|\d+[.)])\s+/.test(trimmed)) return null;
   if (/^\[Imagen\s+\d+/i.test(trimmed)) return null;
 
   const boldMatch =
@@ -81,38 +96,85 @@ function isStandaloneBoldHeading(
   return null;
 }
 
-function renderFormattedLine(
-  line: string,
+function renderListMarker(
+  item: Extract<ParsedDocumentLine, { kind: 'list' }>
+) {
+  if (item.listType === 'numbered') {
+    return (
+      <span className="text-[var(--primary)] font-bold tabular-nums select-none shrink-0">
+        {item.marker}
+      </span>
+    );
+  }
+
+  if (item.isDash) {
+    return (
+      <span className="text-[var(--primary)] font-bold select-none shrink-0">
+        –
+      </span>
+    );
+  }
+
+  const shape = ((item.level % 3) + 3) % 3;
+  if (shape === 0) {
+    return (
+      <span className="text-[var(--primary)] font-bold select-none shrink-0">
+        •
+      </span>
+    );
+  }
+
+  if (shape === 1) {
+    return (
+      <span
+        className="inline-flex items-center justify-center h-[23px] w-2.5 select-none shrink-0"
+        aria-hidden="true"
+      >
+        <span className="w-[5.5px] h-[5.5px] rounded-full border-[1.5px] border-[var(--primary)]" />
+      </span>
+    );
+  }
+
+  return (
+    <span
+      className="inline-flex items-center justify-center h-[23px] w-2.5 select-none shrink-0"
+      aria-hidden="true"
+    >
+      <span className="w-[5px] h-[5px] rounded-[1px] bg-[var(--primary)]" />
+    </span>
+  );
+}
+
+function renderParsedLine(
+  parsed: ParsedDocumentLine,
   lineKey: string,
   isFirstLineOfFirstPara: boolean,
   includeHeadingLabels: boolean,
   rootHeadingLevel?: 1 | 2 | 3 | 4
 ) {
-  const trimmed = line.trim();
-  if (!trimmed) return null;
+  if (parsed.kind === 'empty') return null;
 
-  const imgMatch = trimmed.match(/^\[(Imagen\s+\d+(?::[^\]]*)?)\]$/i);
-  if (imgMatch) {
+  if (parsed.kind === 'image') {
+    const inner = parsed.trimmed.slice(1, -1);
     return (
       <span
         key={lineKey}
         className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[5px] bg-[var(--surface-secondary)] border border-[var(--border)] text-[12px] font-medium text-[var(--text-muted)] my-0.5"
       >
         <ImageIcon className="w-3.5 h-3.5 shrink-0" />
-        <span>[{imgMatch[1]}]</span>
+        <span>[{inner}]</span>
       </span>
     );
   }
 
-  const headingMatch = trimmed.match(/^(#{1,6})\s+(.+)$/);
-  if (headingMatch) {
-    const rawLevel = Math.min(4, headingMatch[1].length) as 1 | 2 | 3 | 4;
+  if (parsed.kind === 'heading') {
+    const rawLevel = parsed.headingLevel ?? 1;
     const level =
       isFirstLineOfFirstPara && rootHeadingLevel && rawLevel === 1
         ? rootHeadingLevel
         : rawLevel;
     const headingText = formatHeadingWithLevelPrefix(
-      headingMatch[2],
+      parsed.content,
       level,
       includeHeadingLabels
     );
@@ -126,7 +188,25 @@ function renderFormattedLine(
     );
   }
 
-  const standaloneBold = isStandaloneBoldHeading(trimmed, isFirstLineOfFirstPara);
+  if (parsed.kind === 'list') {
+    const padClass =
+      LIST_LEVEL_PADDING_CLASSES[
+        Math.min(parsed.level, LIST_LEVEL_PADDING_CLASSES.length - 1)
+      ];
+    return (
+      <span key={lineKey} className={cn('flex items-start gap-2.5', padClass)}>
+        {renderListMarker(parsed)}
+        <span className="flex-1">
+          {renderInlineSpans(parseInlineMarkdownSpans(parsed.content), lineKey)}
+        </span>
+      </span>
+    );
+  }
+
+  const standaloneBold = isStandaloneBoldHeading(
+    parsed.trimmed,
+    isFirstLineOfFirstPara
+  );
   if (standaloneBold) {
     const effectiveLevel =
       isFirstLineOfFirstPara && rootHeadingLevel && standaloneBold.level === 1
@@ -147,75 +227,9 @@ function renderFormattedLine(
     );
   }
 
-  const bulletMatch = line.match(/^(\s*)([•*])\s+(.+)$/);
-  if (bulletMatch) {
-    const indent = Math.min(2, Math.floor(bulletMatch[1].length / 2));
-    return (
-      <span
-        key={lineKey}
-        className={cn(
-          'flex items-start gap-2.5 pl-1.5',
-          indent === 1 && 'pl-5',
-          indent === 2 && 'pl-9'
-        )}
-      >
-        <span className="text-[var(--primary)] font-bold select-none shrink-0">
-          •
-        </span>
-        <span className="flex-1">
-          {renderInlineSpans(parseInlineMarkdownSpans(bulletMatch[3]), lineKey)}
-        </span>
-      </span>
-    );
-  }
-
-  const dashMatch = line.match(/^(\s*)-\s+(.+)$/);
-  if (dashMatch) {
-    const indent = Math.min(2, Math.floor(dashMatch[1].length / 2));
-    return (
-      <span
-        key={lineKey}
-        className={cn(
-          'flex items-start gap-2.5 pl-1.5',
-          indent === 1 && 'pl-5',
-          indent === 2 && 'pl-9'
-        )}
-      >
-        <span className="text-[var(--primary)] font-bold select-none shrink-0">
-          –
-        </span>
-        <span className="flex-1">
-          {renderInlineSpans(parseInlineMarkdownSpans(dashMatch[2]), lineKey)}
-        </span>
-      </span>
-    );
-  }
-
-  const numberedMatch = line.match(/^(\s*)(\d+[.)])\s+(.+)$/);
-  if (numberedMatch) {
-    const indent = Math.min(2, Math.floor(numberedMatch[1].length / 2));
-    return (
-      <span
-        key={lineKey}
-        className={cn(
-          'flex items-start gap-2.5 pl-1.5',
-          indent === 1 && 'pl-5',
-          indent === 2 && 'pl-9'
-        )}
-      >
-        <span className="text-[var(--primary)] font-bold tabular-nums select-none shrink-0">
-          {numberedMatch[2]}
-        </span>
-        <span className="flex-1">
-          {renderInlineSpans(parseInlineMarkdownSpans(numberedMatch[3]), lineKey)}
-        </span>
-      </span>
-    );
-  }
-
   return (
     <React.Fragment key={lineKey}>
-      {renderInlineSpans(parseInlineMarkdownSpans(line), lineKey)}
+      {renderInlineSpans(parseInlineMarkdownSpans(parsed.rawLine), lineKey)}
     </React.Fragment>
   );
 }
@@ -243,6 +257,8 @@ export function TranslatedTextRenderer({
     );
   }
 
+  const parsedSection = parseSectionLines(paragraphs);
+
   return (
     <div
       onMouseUp={onMouseUp}
@@ -251,39 +267,37 @@ export function TranslatedTextRenderer({
         className
       )}
     >
-      {paragraphs.map((para, pIdx) => {
-        const lines = para.split('\n');
-        return (
-          <div
-            key={`${sectionId ?? 'sec'}-p-${pIdx}`}
-            data-para-index={pIdx}
-            data-section-id={sectionId}
-            className="whitespace-pre-wrap"
-          >
-            {lines.map((line, lIdx) => {
-              const trimmed = line.trim();
-              const isFirst = pIdx === 0 && lIdx === 0;
-              const isHeadingBlock =
-                /^(?:#{1,6}\s+|\s*(?:[•*\-]|\d+[.)])\s+|\[Imagen\s+\d+)/i.test(
-                  trimmed
-                ) || Boolean(isStandaloneBoldHeading(trimmed, isFirst));
+      {parsedSection.map((parsedLines, pIdx) => (
+        <div
+          key={`${sectionId ?? 'sec'}-p-${pIdx}`}
+          data-para-index={pIdx}
+          data-section-id={sectionId}
+          className="whitespace-pre-wrap"
+        >
+          {parsedLines.map((parsed, lIdx) => {
+            const isFirst = pIdx === 0 && lIdx === 0;
+            const isBlockLine =
+              parsed.kind === 'heading' ||
+              parsed.kind === 'list' ||
+              parsed.kind === 'image' ||
+              (parsed.kind === 'text' &&
+                Boolean(isStandaloneBoldHeading(parsed.trimmed, isFirst)));
 
-              return (
-                <React.Fragment key={`${pIdx}-${lIdx}`}>
-                  {renderFormattedLine(
-                    line,
-                    `${pIdx}-${lIdx}`,
-                    isFirst,
-                    includeHeadingLabels,
-                    rootHeadingLevel
-                  )}
-                  {lIdx < lines.length - 1 && !isHeadingBlock && <br />}
-                </React.Fragment>
-              );
-            })}
-          </div>
-        );
-      })}
+            return (
+              <React.Fragment key={`${pIdx}-${lIdx}`}>
+                {renderParsedLine(
+                  parsed,
+                  `${pIdx}-${lIdx}`,
+                  isFirst,
+                  includeHeadingLabels,
+                  rootHeadingLevel
+                )}
+                {lIdx < parsedLines.length - 1 && !isBlockLine && <br />}
+              </React.Fragment>
+            );
+          })}
+        </div>
+      ))}
     </div>
   );
 }

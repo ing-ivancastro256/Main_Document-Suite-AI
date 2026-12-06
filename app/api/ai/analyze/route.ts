@@ -28,8 +28,10 @@ interface RawAnalysisJson {
   tipo_documento?: string;
   tema_principal?: string;
   resumen_general?: string;
-  metodo_mecanismo?: string;
   cliente_ideal?: string;
+  problema_resuelve?: string;
+  promesa_resultado?: string;
+  metodo_mecanismo?: string;
   indice_origen?: string;
   indice_texto?: string;
   secciones?: RawSection[];
@@ -145,8 +147,10 @@ export async function POST(req: NextRequest) {
                 tipo_documento: { type: GeminiSchemaType.STRING },
                 tema_principal: { type: GeminiSchemaType.STRING },
                 resumen_general: { type: GeminiSchemaType.STRING },
-                metodo_mecanismo: { type: GeminiSchemaType.STRING },
                 cliente_ideal: { type: GeminiSchemaType.STRING },
+                problema_resuelve: { type: GeminiSchemaType.STRING },
+                promesa_resultado: { type: GeminiSchemaType.STRING },
+                metodo_mecanismo: { type: GeminiSchemaType.STRING },
                 indice_origen: { type: GeminiSchemaType.STRING },
                 indice_texto: { type: GeminiSchemaType.STRING },
                 secciones: {
@@ -172,8 +176,10 @@ export async function POST(req: NextRequest) {
                 'tipo_documento',
                 'tema_principal',
                 'resumen_general',
-                'metodo_mecanismo',
                 'cliente_ideal',
+                'problema_resuelve',
+                'promesa_resultado',
+                'metodo_mecanismo',
                 'indice_origen',
                 'indice_texto',
                 'secciones',
@@ -308,8 +314,10 @@ export async function POST(req: NextRequest) {
         documentType: parsed.tipo_documento?.trim() || 'Documento',
         mainTopic: parsed.tema_principal?.trim() || 'Sin descripción disponible.',
         bookSummary: parsed.resumen_general?.trim() || undefined,
-        methodology: parsed.metodo_mecanismo?.trim() || undefined,
         idealClient: parsed.cliente_ideal?.trim() || undefined,
+        problemSolved: parsed.problema_resuelve?.trim() || undefined,
+        readerPromise: parsed.promesa_resultado?.trim() || undefined,
+        methodology: parsed.metodo_mecanismo?.trim() || undefined,
         tableOfContentsText,
         tocSource,
       },

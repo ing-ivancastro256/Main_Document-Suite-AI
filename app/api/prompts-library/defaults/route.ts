@@ -82,10 +82,10 @@ const INLINE_PROMPTS: FactoryPromptDefinition[] = [
     slug: 'doc-analysis-prompt',
     name: 'Análisis de documento (Estructura, resumen e índice)',
     description:
-      'Analiza las primeras páginas y encabezados principales para detectar idioma, tema, resumen ejecutivo, cliente ideal, método, portada y títulos tanto originales como en español.',
+      'Analiza las primeras páginas y encabezados principales para detectar idioma, tema, resumen ejecutivo, persona (cliente ideal), problema, promesa, solución (método), portada y títulos en original y español.',
     category: 'Análisis y Traducción',
     origin: 'Módulo Análisis de documentos · lib/prompts/translation-prompts.ts',
-    versionLabel: '1.5',
+    versionLabel: '1.6',
     defaultFileKey: 'inline:doc-analysis',
     content: ANALYSIS_PROMPT_TEMPLATE,
   },

@@ -121,6 +121,8 @@ export interface DocumentSection {
   summary?: string;
   selectedForTranslation: boolean;
   isTranslated: boolean;
+  skipTranslation?: boolean;
+  exportOrder?: number;
   wordCount: number;
   splitGroupId?: string;
   splitOriginalStartPage?: number;
@@ -140,8 +142,10 @@ export interface DocumentAnalysis {
   documentType: string;
   mainTopic: string;
   bookSummary?: string;
-  methodology?: string;
   idealClient?: string;
+  problemSolved?: string;
+  readerPromise?: string;
+  methodology?: string;
   tableOfContentsText?: string;
   tocSource?: 'original' | 'generado';
   draftSections?: DocumentSection[];

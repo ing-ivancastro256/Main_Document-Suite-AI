@@ -1,7 +1,11 @@
 'use client';
 
 import * as React from 'react';
+import Image from 'next/image';
 import {
+  ArrowDown,
+  ArrowUp,
+  Ban,
   Check,
   Copy,
   Download,
@@ -45,6 +49,7 @@ interface TranslatedChapterEntry {
   blocks: TranslationBlock[];
   paragraphs: string[];
   charCount: number;
+  isSkipped?: boolean;
 }
 
 function buildSafeFilename(name: string): string {
@@ -102,6 +107,7 @@ export function ExportTab({
   );
   const [modalEntry, setModalEntry] =
     React.useState<TranslatedChapterEntry | null>(null);
+  const [reordering, setReordering] = React.useState(false);
 
   const autoTranslatedDocRef = React.useRef<string | null>(null);
 
@@ -138,57 +144,100 @@ export function ExportTab({
     [blocks]
   );
 
+  const sourceOrderedSections = React.useMemo(
+    () => [...sections].sort((a, b) => a.order - b.order),
+    [sections]
+  );
+
   const translatedEntries = React.useMemo<TranslatedChapterEntry[]>(() => {
-    const ordered = [...sections].sort((a, b) => a.order - b.order);
+    const ordered = [...sections].sort(
+      (a, b) => (a.exportOrder ?? a.order) - (b.exportOrder ?? b.order)
+    );
     const list: TranslatedChapterEntry[] = [];
 
     for (const sec of ordered) {
       const secBlocks = blocks
         .filter((b) => b.sectionId === sec.id)
         .sort((a, b) => a.blockIndex - b.blockIndex);
-      if (
-        secBlocks.length === 0 ||
-        !secBlocks.every((b) => b.status === 'completed')
-      ) {
-        continue;
+      const secTranslated =
+        secBlocks.length > 0 &&
+        secBlocks.every((b) => b.status === 'completed');
+
+      if (secTranslated) {
+        const paragraphs = secBlocks
+          .flatMap((blk) => blk.translatedParagraphs)
+          .map((p) => p.trim())
+          .filter(Boolean);
+
+        if (paragraphs.length === 0) continue;
+
+        const built = buildExportSections({
+          document: docRecord,
+          sections: [sec],
+          sourceSections: sourceOrderedSections,
+          blocks: secBlocks,
+          title: sec.translatedTitle || sec.title,
+          author: documentAuthor,
+          targetLanguage,
+          onlyTranslated: true,
+          includeMeaningParens,
+          includeHeadingLabels,
+          coverMode: 'blank',
+          includeToc: false,
+        });
+
+        const displayTitle =
+          built[0]?.displayTitle || sec.translatedTitle?.trim() || sec.title;
+        const charCount = paragraphs.join('\n\n').length;
+        list.push({
+          section: sec,
+          displayTitle,
+          blocks: secBlocks,
+          paragraphs,
+          charCount,
+          isSkipped: false,
+        });
+      } else if (sec.skipTranslation) {
+        const built = buildExportSections({
+          document: docRecord,
+          sections: [sec],
+          sourceSections: sourceOrderedSections,
+          blocks: [],
+          title: sec.translatedTitle || sec.title,
+          author: documentAuthor,
+          targetLanguage,
+          onlyTranslated: true,
+          includeMeaningParens,
+          includeHeadingLabels,
+          coverMode: 'blank',
+          includeToc: false,
+          keepGraphicCoverPlaceholder: true,
+        });
+
+        const builtEntry = built[0];
+        const paragraphs = builtEntry?.paragraphs ?? [
+          sec.type === 'portada'
+            ? '[Portada gráfica conservada del original sin traducción]'
+            : '[Contenido gráfico o visual conservado del original sin traducción]',
+        ];
+        const displayTitle =
+          builtEntry?.displayTitle || sec.translatedTitle?.trim() || sec.title;
+        const charCount = paragraphs.join('\n\n').length;
+        list.push({
+          section: sec,
+          displayTitle,
+          blocks: [],
+          paragraphs,
+          charCount,
+          isSkipped: true,
+        });
       }
-
-      const paragraphs = secBlocks
-        .flatMap((blk) => blk.translatedParagraphs)
-        .map((p) => p.trim())
-        .filter(Boolean);
-
-      if (paragraphs.length === 0) continue;
-
-      const built = buildExportSections({
-        document: docRecord,
-        sections: [sec],
-        blocks: secBlocks,
-        title: sec.translatedTitle || sec.title,
-        author: documentAuthor,
-        targetLanguage,
-        onlyTranslated: true,
-        includeMeaningParens,
-        includeHeadingLabels,
-        coverMode: 'blank',
-        includeToc: false,
-      });
-
-      const displayTitle =
-        built[0]?.displayTitle || sec.translatedTitle?.trim() || sec.title;
-      const charCount = paragraphs.join('\n\n').length;
-      list.push({
-        section: sec,
-        displayTitle,
-        blocks: secBlocks,
-        paragraphs,
-        charCount,
-      });
     }
 
     return list;
   }, [
     sections,
+    sourceOrderedSections,
     blocks,
     docRecord,
     documentAuthor,
@@ -197,13 +246,20 @@ export function ExportTab({
     includeHeadingLabels,
   ]);
 
+  const skippedEntriesCount = React.useMemo(
+    () => translatedEntries.filter((e) => e.isSkipped).length,
+    [translatedEntries]
+  );
+  const translatedOnlyCount = translatedEntries.length - skippedEntriesCount;
+
   const isTargetSpanish = React.useMemo(
     () => targetLanguage.toLowerCase().includes('español') || targetLanguage.toLowerCase().includes('spanish'),
     [targetLanguage]
   );
 
   const needsSpanishTitleFix = React.useMemo(() => {
-    if (!isTargetSpanish || translatedEntries.length === 0) return false;
+    const aiTranslatedEntries = translatedEntries.filter((e) => !e.isSkipped);
+    if (!isTargetSpanish || aiTranslatedEntries.length === 0) return false;
     const isSourceNonSpanish =
       Boolean(analysis?.detectedLanguage) &&
       !analysis!.detectedLanguage.toLowerCase().includes('español') &&
@@ -214,7 +270,7 @@ export function ExportTab({
       !fallbackDocTitleEs?.trim() &&
       (isSourceNonSpanish || looksUntranslatedHeadingText(rawDocumentTitle));
 
-    const anyChapterNeedsTitle = translatedEntries.some((entry) => {
+    const anyChapterNeedsTitle = aiTranslatedEntries.some((entry) => {
       if (entry.section.translatedTitle?.trim()) return false;
       if (looksUntranslatedHeadingText(entry.displayTitle, entry.section.title)) {
         return true;
@@ -251,7 +307,10 @@ export function ExportTab({
       }
 
       const targetSections = sections.filter(
-        (s) => !s.translatedTitle?.trim() || looksUntranslatedHeadingText(s.translatedTitle, s.title)
+        (s) =>
+          !s.skipTranslation &&
+          (!s.translatedTitle?.trim() ||
+            looksUntranslatedHeadingText(s.translatedTitle, s.title))
       );
 
       setTranslatingTitles(true);
@@ -368,6 +427,7 @@ export function ExportTab({
     () => ({
       document: docRecord,
       sections,
+      sourceSections: sourceOrderedSections,
       blocks: completedBlocks,
       title: documentTitle,
       subtitle: documentSubtitle,
@@ -382,6 +442,7 @@ export function ExportTab({
     [
       docRecord,
       sections,
+      sourceOrderedSections,
       completedBlocks,
       documentTitle,
       documentSubtitle,
@@ -476,7 +537,10 @@ export function ExportTab({
   };
 
   const handleDownloadAllMarkdown = async () => {
-    const md = buildExportMarkdown(bulkExportOptions);
+    const md = buildExportMarkdown({
+      ...bulkExportOptions,
+      keepGraphicCoverPlaceholder: true,
+    });
     const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
     triggerBlobDownload(blob, `${buildSafeFilename(documentTitle)}.md`);
     await logExportActivity('Markdown completo', documentTitle);
@@ -484,7 +548,10 @@ export function ExportTab({
   };
 
   const handleDownloadAllTxt = async () => {
-    const txt = buildExportPlainText(bulkExportOptions);
+    const txt = buildExportPlainText({
+      ...bulkExportOptions,
+      keepGraphicCoverPlaceholder: true,
+    });
     const blob = new Blob([txt], { type: 'text/plain;charset=utf-8' });
     triggerBlobDownload(blob, `${buildSafeFilename(documentTitle)}.txt`);
     await logExportActivity('TXT completo', documentTitle);
@@ -492,8 +559,52 @@ export function ExportTab({
   };
 
   const handleCopyAll = async () => {
-    const txt = buildExportPlainText(bulkExportOptions);
+    const txt = buildExportPlainText({
+      ...bulkExportOptions,
+      keepGraphicCoverPlaceholder: true,
+    });
     await handleCopyText('all', txt, documentTitle);
+  };
+
+  const handleMoveExportSection = async (
+    sectionId: string,
+    direction: 'up' | 'down'
+  ) => {
+    if (reordering) return;
+    const idx = translatedEntries.findIndex((e) => e.section.id === sectionId);
+    const targetIdx = direction === 'up' ? idx - 1 : idx + 1;
+    if (idx < 0 || targetIdx < 0 || targetIdx >= translatedEntries.length) {
+      return;
+    }
+
+    const currentId = translatedEntries[idx].section.id;
+    const neighborId = translatedEntries[targetIdx].section.id;
+    const sortedAll = [...sections].sort(
+      (a, b) => (a.exportOrder ?? a.order) - (b.exportOrder ?? b.order)
+    );
+    const posA = sortedAll.findIndex((s) => s.id === currentId);
+    const posB = sortedAll.findIndex((s) => s.id === neighborId);
+    if (posA < 0 || posB < 0) return;
+
+    [sortedAll[posA], sortedAll[posB]] = [sortedAll[posB], sortedAll[posA]];
+    const renumbered = sortedAll.map((sec, i) => ({
+      ...sec,
+      exportOrder: i + 1,
+    }));
+
+    setReordering(true);
+    try {
+      await getRepository().saveSections(renumbered);
+      await onUpdated?.();
+    } catch (err) {
+      notify({
+        tone: 'error',
+        title: 'No se pudo actualizar el orden de exportación',
+        description: err instanceof Error ? err.message : undefined,
+      });
+    } finally {
+      setReordering(false);
+    }
   };
 
   const buildChapterExportOptions = (
@@ -501,6 +612,7 @@ export function ExportTab({
   ): ExportOptions => ({
     document: docRecord,
     sections: [entry.section],
+    sourceSections: sourceOrderedSections,
     blocks: entry.blocks,
     title: entry.displayTitle,
     author: documentAuthor,
@@ -508,8 +620,14 @@ export function ExportTab({
     onlyTranslated: true,
     includeMeaningParens,
     includeHeadingLabels,
-    coverMode: 'blank',
+    coverMode:
+      entry.isSkipped &&
+      entry.section.type === 'portada' &&
+      docRecord.coverDataUrl
+        ? 'graphic'
+        : 'blank',
     includeToc: false,
+    keepGraphicCoverPlaceholder: true,
   });
 
   const handleDownloadChapterPdf = async (entry: TranslatedChapterEntry) => {
@@ -593,14 +711,20 @@ export function ExportTab({
         <CardHeader className="flex-wrap">
           <div className="min-w-0">
             <h2 className="text-base font-medium text-[var(--text)]">
-              Documentos traducidos ({translatedEntries.length})
+              Documentos listos para exportar ({translatedEntries.length})
             </h2>
-            <p className="text-xs text-[var(--text-muted)] mt-0.5">
+            <p className="text-xs text-[var(--text-muted)] mt-0.5 tabular-nums">
               Título de exportación:{' '}
               <span className="font-medium text-[var(--text)]">
                 {documentTitle}
               </span>
               {documentSubtitle ? ` — ${documentSubtitle}` : ''}
+              {skippedEntriesCount > 0 && (
+                <>
+                  {' · '}
+                  {translatedOnlyCount} traducidos · {skippedEntriesCount} sin traducción
+                </>
+              )}
             </p>
           </div>
 
@@ -726,7 +850,7 @@ export function ExportTab({
         </Card>
       ) : (
         <div className="space-y-3">
-          {translatedEntries.map((entry) => {
+          {translatedEntries.map((entry, idx) => {
             const { section: sec, charCount } = entry;
             const secLevel = sec.level ?? 1;
             const labeledTitle = formatHeadingWithLevelPrefix(
@@ -749,9 +873,33 @@ export function ExportTab({
                 )}
               >
                 <CardBody className="py-3.5 px-4 flex flex-col md:flex-row md:items-center justify-between gap-4">
-                  {/* Left: Chapter Title, Status & Metadata */}
+                  {/* Left: Reorder Arrows + Chapter Title, Status & Metadata */}
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-2.5 flex-wrap">
+                      <div className="inline-flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          disabled={idx === 0 || reordering}
+                          onClick={() => void handleMoveExportSection(sec.id, 'up')}
+                          aria-label={`Subir ${labeledTitle}`}
+                          title="Subir capítulo en el orden de exportación"
+                          className="w-7 h-7 inline-flex items-center justify-center rounded-[5px] border border-[var(--border)] bg-[var(--surface)] text-[var(--text-muted)] hover:text-[var(--text)] hover:bg-[var(--surface-secondary)] disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer transition-colors"
+                        >
+                          <ArrowUp className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={
+                            idx === translatedEntries.length - 1 || reordering
+                          }
+                          onClick={() => void handleMoveExportSection(sec.id, 'down')}
+                          aria-label={`Bajar ${labeledTitle}`}
+                          title="Bajar capítulo en el orden de exportación"
+                          className="w-7 h-7 inline-flex items-center justify-center rounded-[5px] border border-[var(--border)] bg-[var(--surface)] text-[var(--text-muted)] hover:text-[var(--text)] hover:bg-[var(--surface-secondary)] disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer transition-colors"
+                        >
+                          <ArrowDown className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
                       <span
                         title={`Cabecera asignada en Análisis: H${secLevel}`}
                         className={cn(
@@ -766,13 +914,20 @@ export function ExportTab({
                       <h3 className="text-sm font-semibold text-[var(--text)] truncate">
                         {labeledTitle}
                       </h3>
-                      <span className="text-xs font-medium text-[var(--success-text)]">
-                        Traducido
-                      </span>
+                      {entry.isSkipped ? (
+                        <span className="inline-flex items-center gap-1 text-xs font-medium text-[var(--info-text)] whitespace-nowrap">
+                          <Ban className="w-3.5 h-3.5 shrink-0" />
+                          <span>Sin traducción</span>
+                        </span>
+                      ) : (
+                        <span className="text-xs font-medium text-[var(--success-text)] whitespace-nowrap">
+                          Traducido
+                        </span>
+                      )}
                     </div>
                     <p className="text-xs text-[var(--text-muted)] mt-0.5 tabular-nums">
                       {sec.type} · {pageLabel} · {formatNumber(charCount)} caracteres ·{' '}
-                      {targetLanguage}
+                      {entry.isSkipped ? 'Original conservado' : targetLanguage}
                     </p>
                   </div>
 
@@ -888,7 +1043,8 @@ export function ExportTab({
                   </h2>
                 </div>
                 <p className="text-xs text-[var(--text-muted)] mt-0.5 tabular-nums">
-                  {targetLanguage} · {formatNumber(modalEntry.charCount)} caracteres · Solo lectura
+                  {modalEntry.isSkipped ? 'Sin traducción (original)' : targetLanguage} ·{' '}
+                  {formatNumber(modalEntry.charCount)} caracteres · Solo lectura
                 </p>
               </div>
               <button
@@ -902,6 +1058,20 @@ export function ExportTab({
             </div>
 
             <div className="p-5 overflow-y-auto flex-1 bg-[var(--surface-secondary)]">
+              {modalEntry.isSkipped &&
+                modalEntry.section.type === 'portada' &&
+                docRecord.coverDataUrl && (
+                  <div className="mb-4 flex justify-center">
+                    <Image
+                      src={docRecord.coverDataUrl}
+                      alt={modalEntry.displayTitle}
+                      width={520}
+                      height={680}
+                      referrerPolicy="no-referrer"
+                      className="max-h-[420px] w-auto rounded-[6px] border border-[var(--border)] shadow-xs object-contain bg-[var(--surface)]"
+                    />
+                  </div>
+                )}
               <TranslatedTextRenderer
                 includeHeadingLabels={includeHeadingLabels}
                 paragraphs={modalEntry.paragraphs.map((p) =>

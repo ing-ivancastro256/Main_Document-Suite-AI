@@ -1,3 +1,4 @@
+import { trimParagraphPreservingListIndent } from '@/lib/translation/list-utils';
 import type { DocumentPage } from '@/lib/types/domain';
 
 export function isStandalonePageNumberLine(plain: string): boolean {
@@ -128,10 +129,9 @@ export function cleanStoredDocumentPages(pages: DocumentPage[]): DocumentPage[] 
       return true;
     });
 
-    const cleanedText = keptLines
-      .join('\n')
-      .replace(/\n{3,}/g, '\n\n')
-      .trim();
+    const cleanedText = trimParagraphPreservingListIndent(
+      keptLines.join('\n').replace(/\n{3,}/g, '\n\n')
+    );
 
     if (cleanedText === page.text) {
       return page;

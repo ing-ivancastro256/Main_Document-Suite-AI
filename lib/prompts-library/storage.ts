@@ -9,7 +9,7 @@ import { generateId, parseJsonResponseSafely } from '@/lib/utils';
 const DB_NAME = 'docsuite_prompt_library';
 const DB_VERSION = 1;
 const STORE_NAME = 'prompts';
-const SEED_FLAG_KEY = 'docsuite_prompt_library_seeded_v18';
+const SEED_FLAG_KEY = 'docsuite_prompt_library_seeded_v19';
 const LEGACY_BRANDING_BUILTIN_IDS = new Set([
   'prompt-branding-step1-extraction',
   'prompt-branding-step2-generation',

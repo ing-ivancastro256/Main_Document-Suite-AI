@@ -2,6 +2,7 @@
 
 import * as React from 'react';
 import {
+  Ban,
   BookOpen,
   Check,
   CheckSquare,
@@ -647,7 +648,11 @@ export function TranslateTab({
         const secBlocks = workingBlocks.filter((b) => b.sectionId === blk.sectionId);
         const sectionDone = secBlocks.every((b) => b.status === 'completed');
         if (sectionDone && sectionObj) {
-          await repo.updateSection({ ...sectionObj, isTranslated: true });
+          await repo.updateSection({
+            ...sectionObj,
+            isTranslated: true,
+            skipTranslation: false,
+          });
           await saveVersionSnapshot(
             sectionObj,
             secBlocks,
@@ -673,10 +678,17 @@ export function TranslateTab({
         updatedAt: doneAt,
       };
       await repo.saveTranslationJob(workingJob);
+      const allSectionsResolved =
+        orderedSections.length === 0 ||
+        orderedSections.every((s) => {
+          if (s.skipTranslation) return true;
+          const sb = workingBlocks.filter((b) => b.sectionId === s.id);
+          return sb.length > 0 && sb.every((b) => b.status === 'completed');
+        });
       await repo.saveDocument({
         ...docRecord,
         targetLanguage,
-        status: 'completed',
+        status: allSectionsResolved ? 'completed' : 'translating',
         updatedAt: doneAt,
       });
       await repo.addActivity({
@@ -728,8 +740,9 @@ export function TranslateTab({
     const repo = getRepository();
     const updated = sections.map((s) => ({
       ...s,
-      selectedForTranslation:
-        s.type === 'capitulo' || s.type === 'anexo' || s.type === 'otro',
+      selectedForTranslation: s.skipTranslation
+        ? false
+        : s.type === 'capitulo' || s.type === 'anexo' || s.type === 'otro',
     }));
     await repo.saveSections(updated);
     await onUpdated();
@@ -739,10 +752,54 @@ export function TranslateTab({
     const repo = getRepository();
     const updated = sections.map((s) => ({
       ...s,
-      selectedForTranslation: selected,
+      selectedForTranslation: selected && !s.skipTranslation,
     }));
     await repo.saveSections(updated);
     await onUpdated();
+  };
+
+  const handleToggleSkipTranslation = async (sec: DocumentSection) => {
+    if (running) return;
+    const repo = getRepository();
+    const nextSkip = !sec.skipTranslation;
+    const updatedSec: DocumentSection = {
+      ...sec,
+      skipTranslation: nextSkip,
+      selectedForTranslation: nextSkip ? false : sec.selectedForTranslation,
+    };
+    await repo.updateSection(updatedSec);
+
+    const updatedSectionsList = orderedSections.map((s) =>
+      s.id === sec.id ? updatedSec : s
+    );
+    const allResolved =
+      updatedSectionsList.length > 0 &&
+      updatedSectionsList.every((s) => {
+        if (s.skipTranslation) return true;
+        const sb = blocks.filter((b) => b.sectionId === s.id);
+        return sb.length > 0 && sb.every((b) => b.status === 'completed');
+      });
+    const hasAnyCompletedBlock = blocks.some((b) => b.status === 'completed');
+    const nextDocStatus = allResolved
+      ? 'completed'
+      : hasAnyCompletedBlock
+      ? 'translating'
+      : 'analyzed';
+
+    await repo.saveDocument({
+      ...docRecord,
+      status: nextDocStatus,
+      updatedAt: new Date().toISOString(),
+    });
+    await onUpdated();
+
+    notify({
+      tone: nextSkip ? 'info' : 'success',
+      title: nextSkip ? 'Marcado como No traducir' : 'Pieza restaurada a Pendiente',
+      description: nextSkip
+        ? `"${sec.title}" cuenta como terminado y ya está disponible en Exportar.`
+        : `"${sec.title}" volvió a Pendiente por si deseas traducirlo.`,
+    });
   };
 
   const handleTranslateSingleChapter = async (sec: DocumentSection) => {
@@ -758,6 +815,8 @@ export function TranslateTab({
       notify({
         tone: 'warning',
         title: `La pieza "${sec.title}" no contiene párrafos traducibles.`,
+        description:
+          'Si es portada, contraportada o una sección con solo gráficos, pulsa «No traducir» para completarla y pasarla a Exportar.',
       });
       return;
     }
@@ -817,11 +876,12 @@ export function TranslateTab({
         updatedAt: now,
       };
 
-      if (!sec.selectedForTranslation || sec.isTranslated) {
+      if (!sec.selectedForTranslation || sec.isTranslated || sec.skipTranslation) {
         await repo.updateSection({
           ...sec,
           selectedForTranslation: true,
           isTranslated: false,
+          skipTranslation: false,
         });
       }
 
@@ -980,7 +1040,9 @@ export function TranslateTab({
       return;
     }
 
-    const selectedSections = orderedSections.filter((s) => s.selectedForTranslation);
+    const selectedSections = orderedSections.filter(
+      (s) => s.selectedForTranslation && !s.skipTranslation
+    );
     if (selectedSections.length === 0) {
       notify({
         tone: 'warning',
@@ -1626,10 +1688,40 @@ export function TranslateTab({
   const completedBlocksCount = blocks.filter((b) => b.status === 'completed').length;
   const hasPendingBlocks = blocks.some((b) => b.status !== 'completed');
   const jobMeta = activeJob ? JOB_STATUS_META[activeJob.status] : null;
-  const progressPct =
+  const translatedSectionIds = React.useMemo(() => {
+    const ids = new Set<string>();
+    for (const sec of orderedSections) {
+      const sb = blocks.filter((b) => b.sectionId === sec.id);
+      if (sb.length > 0 && sb.every((b) => b.status === 'completed')) {
+        ids.add(sec.id);
+      }
+    }
+    return ids;
+  }, [orderedSections, blocks]);
+  const skippedSectionIds = React.useMemo(
+    () =>
+      new Set(
+        orderedSections
+          .filter((s) => Boolean(s.skipTranslation) && !translatedSectionIds.has(s.id))
+          .map((s) => s.id)
+      ),
+    [orderedSections, translatedSectionIds]
+  );
+  const resolvedSectionsCount =
+    translatedSectionIds.size + skippedSectionIds.size;
+  const totalSectionsCount = orderedSections.length;
+  const sectionsProgressPct =
+    totalSectionsCount > 0
+      ? Math.round((resolvedSectionsCount / totalSectionsCount) * 100)
+      : 0;
+  const blockProgressPct =
     activeJob && activeJob.totalBlocks > 0
       ? Math.round((completedBlocksCount / activeJob.totalBlocks) * 100)
       : 0;
+  const progressPct =
+    translationMode === 'chapters' && totalSectionsCount > 0
+      ? sectionsProgressPct
+      : blockProgressPct;
   const pdfNeedsStyleRefresh = React.useMemo(() => {
     if (docRecord.fileType !== 'pdf') return false;
     const joined = docRecord.pages.map((p) => p.text).join('\n');
@@ -1931,7 +2023,7 @@ export function TranslateTab({
                         </>
                       )}
                     </Button>
-                    {completedBlocksCount > 0 && (
+                    {(completedBlocksCount > 0 || skippedSectionIds.size > 0) && (
                       <Button variant="secondary" onClick={onGoToExport}>
                         Ir a Exportar
                       </Button>
@@ -1942,20 +2034,42 @@ export function TranslateTab({
             </div>
           </div>
 
-          {activeJob && (
+          {(activeJob || (translationMode === 'chapters' && resolvedSectionsCount > 0)) && (
             <div className="space-y-2">
               <div className="flex items-center justify-between text-xs text-[var(--text-muted)] tabular-nums flex-wrap gap-2">
                 <span>
-                  Progreso: {completedBlocksCount} de {activeJob.totalBlocks} ({progressPct}%) ·{' '}
-                  Modelo usado:{' '}
-                  <strong className="text-[var(--text)]">
-                    {resolveModelLabel(providers, activeJob.providerId, activeJob.modelId)}
-                  </strong>
+                  {translationMode === 'chapters' && totalSectionsCount > 0 ? (
+                    <>
+                      Avance total: {resolvedSectionsCount} de {totalSectionsCount} piezas (
+                      {progressPct}%)
+                      {skippedSectionIds.size > 0 && (
+                        <>
+                          {' · '}
+                          {translatedSectionIds.size} traducidas ·{' '}
+                          {skippedSectionIds.size} sin traducción
+                        </>
+                      )}
+                    </>
+                  ) : (
+                    <>
+                      Progreso: {completedBlocksCount} de {activeJob?.totalBlocks ?? 0} ({progressPct}%)
+                    </>
+                  )}
+                  {activeJob && (
+                    <>
+                      {' · '}Modelo usado:{' '}
+                      <strong className="text-[var(--text)]">
+                        {resolveModelLabel(providers, activeJob.providerId, activeJob.modelId)}
+                      </strong>
+                    </>
+                  )}
                 </span>
-                <span>
-                  Tokens: {formatNumber(activeJob.totalTokensIn)} entrada /{' '}
-                  {formatNumber(activeJob.totalTokensOut)} salida
-                </span>
+                {activeJob && (
+                  <span>
+                    Tokens: {formatNumber(activeJob.totalTokensIn)} entrada /{' '}
+                    {formatNumber(activeJob.totalTokensOut)} salida
+                  </span>
+                )}
               </div>
               <div className="h-2 w-full rounded-full bg-[var(--surface-neutral-muted)] overflow-hidden">
                 <div
@@ -1963,7 +2077,7 @@ export function TranslateTab({
                   style={{ width: `${progressPct}%` }}
                 />
               </div>
-              {activeJob.fallbackTriggered && (
+              {activeJob && activeJob.fallbackTriggered && (
                 <AlertBanner
                   tone="info"
                   title={`Traducción completada con ${resolveModelLabel(
@@ -1980,7 +2094,7 @@ export function TranslateTab({
                     )} por disponibilidad del modelo elegido.`}
                 </AlertBanner>
               )}
-              {activeJob.lastError && (
+              {activeJob && activeJob.lastError && (
                 <AlertBanner tone="error" title="Último error registrado">
                   {activeJob.lastError}
                 </AlertBanner>
@@ -2066,10 +2180,10 @@ export function TranslateTab({
                 </div>
 
                 {/* Table Header Row: PIEZA | ESTADO | Actions */}
-                <div className="hidden sm:grid sm:grid-cols-[minmax(0,1fr)_120px_auto] items-center gap-4 px-4 py-2.5 border-b border-[var(--border)] bg-[var(--surface-secondary)]/50 text-[11px] font-medium uppercase tracking-wider text-[var(--text-muted)]">
+                <div className="hidden sm:grid sm:grid-cols-[minmax(0,1fr)_140px_auto] items-center gap-4 px-4 py-2.5 border-b border-[var(--border)] bg-[var(--surface-secondary)]/50 text-[11px] font-medium uppercase tracking-wider text-[var(--text-muted)]">
                   <div className="pl-7">PIEZA</div>
                   <div>ESTADO</div>
-                  <div className="text-right min-w-[216px]" aria-hidden="true" />
+                  <div className="text-right min-w-[232px]" aria-hidden="true" />
                 </div>
 
                 <div className="divide-y divide-[var(--border)]">
@@ -2082,6 +2196,7 @@ export function TranslateTab({
                     ).length;
                     const secDone =
                       secBlocks.length > 0 && secCompletedCount === secBlocks.length;
+                    const isSkipped = Boolean(sec.skipTranslation) && !secDone;
                     const secParagraphPointers = secDone
                       ? getSectionParagraphPointers(secBlocks)
                       : [];
@@ -2103,16 +2218,21 @@ export function TranslateTab({
 
                     return (
                       <div key={sec.id} className="transition-colors">
-                        <div className="px-4 py-3 grid grid-cols-1 sm:grid-cols-[minmax(0,1fr)_120px_auto] items-center gap-3 sm:gap-4 hover:bg-[var(--surface-secondary)]/50">
+                        <div className="px-4 py-3 grid grid-cols-1 sm:grid-cols-[minmax(0,1fr)_140px_auto] items-center gap-3 sm:gap-4 hover:bg-[var(--surface-secondary)]/50">
                           {/* PIEZA */}
                           <div className="flex items-start gap-3 min-w-0">
                             <input
                               type="checkbox"
-                              checked={sec.selectedForTranslation}
-                              disabled={running}
+                              checked={sec.selectedForTranslation && !isSkipped}
+                              disabled={running || isSkipped}
+                              title={
+                                isSkipped
+                                  ? 'Marcada como No traducir (pulsa Restaurar para incluir en lotes)'
+                                  : undefined
+                              }
                               onChange={() => void toggleChapterSelected(sec)}
                               aria-label={`Seleccionar capítulo ${sec.title}`}
-                              className="mt-1 rounded border-[var(--border)] cursor-pointer shrink-0"
+                              className="mt-1 rounded border-[var(--border)] cursor-pointer shrink-0 disabled:opacity-40 disabled:cursor-not-allowed"
                             />
                             <div
                               className={cn(
@@ -2155,22 +2275,27 @@ export function TranslateTab({
                           {/* ESTADO */}
                           <div className="pl-7 sm:pl-0">
                             {secDone ? (
-                              <span className="text-xs font-medium text-[var(--success-text)]">
+                              <span className="text-xs font-medium text-[var(--success-text)] whitespace-nowrap">
                                 Traducida
                               </span>
+                            ) : isSkipped ? (
+                              <span className="inline-flex items-center gap-1 text-xs font-medium text-[var(--info-text)] whitespace-nowrap">
+                                <Ban className="w-3.5 h-3.5 shrink-0" />
+                                <span>Sin traducción</span>
+                              </span>
                             ) : secCompletedCount > 0 ? (
-                              <span className="text-xs font-medium text-[var(--warning-text)] tabular-nums">
+                              <span className="text-xs font-medium text-[var(--warning-text)] tabular-nums whitespace-nowrap">
                                 {secCompletedCount}/{secBlocks.length}
                               </span>
                             ) : (
-                              <span className="text-xs text-[var(--text-muted)]">
+                              <span className="text-xs text-[var(--text-muted)] whitespace-nowrap">
                                 Pendiente
                               </span>
                             )}
                           </div>
 
                           {/* ACTIONS */}
-                          <div className="flex items-center justify-end gap-2 shrink-0 min-w-[216px]">
+                          <div className="flex items-center justify-end gap-2 shrink-0 min-w-[232px] flex-wrap sm:flex-nowrap">
                             {secDone ? (
                               <>
                                 <Button
@@ -2225,17 +2350,40 @@ export function TranslateTab({
                                   <X className="w-4 h-4" />
                                 </Button>
                               </>
-                            ) : (
+                            ) : isSkipped ? (
                               <Button
                                 size="sm"
-                                variant="primary"
-                                loading={isTranslatingThis}
-                                disabled={running || !hasReadyAI}
-                                onClick={() => void handleTranslateSingleChapter(sec)}
+                                variant="secondary"
+                                disabled={running}
+                                onClick={() => void handleToggleSkipTranslation(sec)}
+                                title="Restaurar pieza a Pendiente por si deseas traducirla"
                               >
-                                <Sparkles className="w-3.5 h-3.5" />
-                                <span>Traducir</span>
+                                <RotateCcw className="w-3.5 h-3.5" />
+                                <span>Restaurar</span>
                               </Button>
+                            ) : (
+                              <>
+                                <Button
+                                  size="sm"
+                                  variant="secondary"
+                                  disabled={running}
+                                  onClick={() => void handleToggleSkipTranslation(sec)}
+                                  title="Marcar como No traducir (portada, gráficos, etc.) y pasar directo a Exportar"
+                                >
+                                  <Ban className="w-3.5 h-3.5" />
+                                  <span>No traducir</span>
+                                </Button>
+                                <Button
+                                  size="sm"
+                                  variant="primary"
+                                  loading={isTranslatingThis}
+                                  disabled={running || !hasReadyAI}
+                                  onClick={() => void handleTranslateSingleChapter(sec)}
+                                >
+                                  <Sparkles className="w-3.5 h-3.5" />
+                                  <span>Traducir</span>
+                                </Button>
+                              </>
                             )}
                           </div>
                         </div>

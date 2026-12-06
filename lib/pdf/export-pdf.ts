@@ -1,5 +1,10 @@
 import { parseInlineMarkdownSpans } from '@/lib/guion-yt/export';
 import {
+  getBulletGlyphForLevel,
+  parseSectionLines,
+  trimParagraphPreservingListIndent,
+} from '@/lib/translation/list-utils';
+import {
   applyOriginalTermParens,
   getFullSectionText,
   splitIntoParagraphs,
@@ -16,6 +21,7 @@ export type CoverMode = 'text' | 'graphic' | 'blank';
 export interface ExportOptions {
   document: DocumentRecord;
   sections: DocumentSection[];
+  sourceSections?: DocumentSection[];
   blocks: TranslationBlock[];
   title: string;
   subtitle?: string;
@@ -26,12 +32,14 @@ export interface ExportOptions {
   includeHeadingLabels?: boolean;
   coverMode: CoverMode;
   includeToc: boolean;
+  keepGraphicCoverPlaceholder?: boolean;
 }
 
 export interface ExportSectionEntry {
   section: DocumentSection;
   displayTitle: string;
   paragraphs: string[];
+  isSkipped?: boolean;
 }
 
 export function formatHeadingWithLevelPrefix(
@@ -147,7 +155,11 @@ function extractDisplayTitleAndBody(
   const fallbackTitle = section.translatedTitle?.trim() || section.title;
 
   if (section.type === 'portada') {
-    const coverTitle = section.translatedTitle?.trim() || 'Portada';
+    const coverTitle =
+      section.translatedTitle?.trim() ||
+      (section.skipTranslation && section.title.trim()
+        ? section.title.trim()
+        : 'Portada');
     return {
       displayTitle: coverTitle,
       paragraphs: rawParagraphs,
@@ -173,7 +185,9 @@ function extractDisplayTitleAndBody(
       ? section.translatedTitle.trim()
       : detected.heading;
 
-  const remainingFirstLines = lines.slice(1).join('\n').trim();
+  const remainingFirstLines = trimParagraphPreservingListIndent(
+    lines.slice(1).join('\n')
+  );
   const restParagraphs = remainingFirstLines
     ? [remainingFirstLines, ...rawParagraphs.slice(1)]
     : rawParagraphs.slice(1);
@@ -193,7 +207,13 @@ export function buildExportSections(options: ExportOptions): ExportSectionEntry[
     blocksBySection.set(b.sectionId, arr);
   }
 
-  const orderedSections = [...options.sections].sort((a, b) => a.order - b.order);
+  const sourceOrderSections = [
+    ...(options.sourceSections ?? options.sections),
+  ].sort((a, b) => a.order - b.order);
+
+  const orderedSections = [...options.sections].sort(
+    (a, b) => (a.exportOrder ?? a.order) - (b.exportOrder ?? b.order)
+  );
   const result: ExportSectionEntry[] = [];
 
   for (const section of orderedSections) {
@@ -221,49 +241,76 @@ export function buildExportSections(options: ExportOptions): ExportSectionEntry[
       if (paragraphs.length > 0) {
         const { displayTitle, paragraphs: bodyParagraphs } =
           extractDisplayTitleAndBody(section, paragraphs);
-        result.push({ section, displayTitle, paragraphs: bodyParagraphs });
+        result.push({
+          section,
+          displayTitle,
+          paragraphs: bodyParagraphs,
+          isSkipped: false,
+        });
+      }
+    } else if (section.skipTranslation) {
+      const rawText = getFullSectionText(
+        options.document.pages,
+        section,
+        sourceOrderSections
+      );
+      const paragraphs = splitIntoParagraphs(rawText).map((p) =>
+        applyOriginalTermParens(p, options.includeMeaningParens)
+      );
+      if (paragraphs.length > 0) {
+        const { displayTitle, paragraphs: bodyParagraphs } =
+          extractDisplayTitleAndBody(section, paragraphs);
+        result.push({
+          section,
+          displayTitle,
+          paragraphs: bodyParagraphs,
+          isSkipped: true,
+        });
+      } else if (
+        section.type === 'portada' &&
+        options.coverMode === 'graphic' &&
+        options.document.coverDataUrl &&
+        !options.keepGraphicCoverPlaceholder
+      ) {
+        // Graphic cover is already rendered on page 1 of bulk PDF/DOCX exports.
+        continue;
+      } else {
+        const fallbackTitle =
+          section.translatedTitle?.trim() ||
+          section.title.trim() ||
+          (section.type === 'portada' ? 'Portada' : 'Sección gráfica');
+        const placeholder =
+          section.type === 'portada'
+            ? '[Portada gráfica conservada del original sin traducción]'
+            : '[Contenido gráfico o visual conservado del original sin traducción]';
+        result.push({
+          section,
+          displayTitle: fallbackTitle,
+          paragraphs: [placeholder],
+          isSkipped: true,
+        });
       }
     } else if (!options.onlyTranslated) {
       const rawText = getFullSectionText(
         options.document.pages,
         section,
-        options.sections
+        sourceOrderSections
       );
       const paragraphs = splitIntoParagraphs(rawText);
       if (paragraphs.length > 0) {
         const { displayTitle, paragraphs: bodyParagraphs } =
           extractDisplayTitleAndBody(section, paragraphs);
-        result.push({ section, displayTitle, paragraphs: bodyParagraphs });
+        result.push({
+          section,
+          displayTitle,
+          paragraphs: bodyParagraphs,
+          isSkipped: false,
+        });
       }
     }
   }
 
   return result;
-}
-
-function applyHeadingLabelsInsideParagraph(
-  para: string,
-  includeHeadingLabels?: boolean,
-  mode: 'markdown' | 'plain' = 'markdown'
-): string {
-  return para
-    .split('\n')
-    .map((line) => {
-      const m = line.trim().match(/^(#{1,6})\s+(.+)$/);
-      if (!m) {
-        return mode === 'plain' ? stripInlineMarkdown(line) : line;
-      }
-      const level = Math.min(4, m[1].length) as 1 | 2 | 3 | 4;
-      const body =
-        mode === 'plain' ? stripInlineMarkdown(m[2]) : m[2].trim();
-      const labeled = formatHeadingWithLevelPrefix(
-        body,
-        level,
-        includeHeadingLabels
-      );
-      return mode === 'plain' ? labeled : `${'#'.repeat(level)} ${labeled}`;
-    })
-    .join('\n');
 }
 
 export function buildExportMarkdown(options: ExportOptions): string {
@@ -312,9 +359,32 @@ export function buildExportMarkdown(options: ExportOptions): string {
     );
     lines.push(`${prefix} ${secLabel}`);
     lines.push('');
-    for (const p of entry.paragraphs) {
-      lines.push(applyHeadingLabelsInsideParagraph(p, includeLabels, 'markdown'));
-      lines.push('');
+    const parsedParagraphs = parseSectionLines(entry.paragraphs);
+    for (const parsedLines of parsedParagraphs) {
+      const renderedLines: string[] = [];
+      for (const item of parsedLines) {
+        if (item.kind === 'empty') continue;
+        if (item.kind === 'heading') {
+          const level = item.headingLevel ?? 1;
+          const labeled = formatHeadingWithLevelPrefix(
+            item.content.trim(),
+            level,
+            includeLabels
+          );
+          renderedLines.push(`${'#'.repeat(level)} ${labeled}`);
+        } else if (item.kind === 'list') {
+          const indent = '  '.repeat(item.level);
+          const marker =
+            item.listType === 'numbered' ? `${item.marker} ` : '- ';
+          renderedLines.push(`${indent}${marker}${item.content}`);
+        } else {
+          renderedLines.push(item.rawLine);
+        }
+      }
+      if (renderedLines.length > 0) {
+        lines.push(renderedLines.join('\n'));
+        lines.push('');
+      }
     }
   }
 
@@ -381,9 +451,38 @@ export function buildExportPlainText(options: ExportOptions): string {
       '-'.repeat(Math.min(48, Math.max(8, secLabel.length)))
     );
     lines.push('');
-    for (const p of entry.paragraphs) {
-      lines.push(applyHeadingLabelsInsideParagraph(p, includeLabels, 'plain'));
-      lines.push('');
+    const parsedParagraphs = parseSectionLines(entry.paragraphs);
+    for (const parsedLines of parsedParagraphs) {
+      const renderedLines: string[] = [];
+      for (const item of parsedLines) {
+        if (item.kind === 'empty') continue;
+        if (item.kind === 'heading') {
+          const level = item.headingLevel ?? 1;
+          const labeled = formatHeadingWithLevelPrefix(
+            stripInlineMarkdown(item.content),
+            level,
+            includeLabels
+          );
+          renderedLines.push(labeled);
+        } else if (item.kind === 'list') {
+          const indent = '  '.repeat(item.level);
+          const marker =
+            item.listType === 'numbered'
+              ? `${item.marker} `
+              : item.isDash
+              ? '– '
+              : `${getBulletGlyphForLevel(item.level)} `;
+          renderedLines.push(
+            `${indent}${marker}${stripInlineMarkdown(item.content)}`
+          );
+        } else {
+          renderedLines.push(stripInlineMarkdown(item.rawLine));
+        }
+      }
+      if (renderedLines.length > 0) {
+        lines.push(renderedLines.join('\n'));
+        lines.push('');
+      }
     }
   }
 
@@ -738,21 +837,19 @@ export async function exportDocumentToPdf(options: ExportOptions): Promise<Blob>
       }
       y += 3.5;
 
-      for (const rawPara of entry.paragraphs) {
-        const trimmed = rawPara.trim();
-        if (!trimmed) continue;
+      const parsedEntryParagraphs = parseSectionLines(entry.paragraphs);
+      for (const parsedLines of parsedEntryParagraphs) {
+        const hasVisible = parsedLines.some((item) => item.kind !== 'empty');
+        if (!hasVisible) continue;
 
-        const internalLines = trimmed.split('\n');
-        for (const rawLine of internalLines) {
-          const line = rawLine.trim();
-          if (!line) continue;
+        for (const item of parsedLines) {
+          if (item.kind === 'empty') continue;
 
-          const subheadingMatch = line.match(/^(#{1,6})\s+(.+)$/);
-          if (subheadingMatch) {
-            const subLevel = Math.min(4, subheadingMatch[1].length) as 1 | 2 | 3 | 4;
+          if (item.kind === 'heading') {
+            const subLevel = item.headingLevel ?? 1;
             const subStyle = PDF_HEADING_SCALE[subLevel];
             const subText = formatHeadingWithLevelPrefix(
-              subheadingMatch[2],
+              item.content,
               subLevel,
               includeLabels
             );
@@ -770,18 +867,55 @@ export async function exportDocumentToPdf(options: ExportOptions): Promise<Blob>
             continue;
           }
 
-          const bulletMatch = line.match(/^([•\-*])\s+(.+)$/);
-          if (bulletMatch) {
-            const marker = bulletMatch[1] === '-' ? '-' : '•';
+          if (item.kind === 'list') {
+            const visualLevel = Math.min(item.level, 6);
             ensureSpace(5.2);
-            doc.setFont('Roboto', 'bold');
-            doc.setFontSize(10.5);
-            doc.setTextColor(15, 43, 70);
-            doc.text(marker, marginX + 2.5, y);
+
+            if (item.listType === 'numbered') {
+              const numX = marginX + 1.5 + visualLevel * 5.5;
+              doc.setFont('Roboto', 'bold');
+              doc.setFontSize(10.5);
+              doc.setTextColor(15, 43, 70);
+              doc.text(item.marker, numX, y);
+              const mWidth = Math.max(6, doc.getTextWidth(item.marker) + 2);
+              const textX = numX + mWidth;
+              renderStyledWrappedLine({
+                text: item.content,
+                xStart: textX,
+                availableWidth: Math.max(40, maxLineWidth - (textX - marginX)),
+                fontSize: 10.5,
+                lineHeight: 5.1,
+                color: [41, 41, 41],
+              });
+              continue;
+            }
+
+            const bulletX = marginX + 2.5 + visualLevel * 5.5;
+            if (item.isDash) {
+              doc.setFont('Roboto', 'bold');
+              doc.setFontSize(10.5);
+              doc.setTextColor(15, 43, 70);
+              doc.text('–', bulletX, y);
+            } else {
+              const shape = ((item.level % 3) + 3) % 3;
+              if (shape === 0) {
+                doc.setFillColor(15, 43, 70);
+                doc.circle(bulletX + 0.85, y - 1.15, 0.72, 'F');
+              } else if (shape === 1) {
+                doc.setLineWidth(0.32);
+                doc.setDrawColor(15, 43, 70);
+                doc.circle(bulletX + 0.85, y - 1.15, 0.75, 'S');
+              } else {
+                doc.setFillColor(15, 43, 70);
+                doc.rect(bulletX + 0.2, y - 1.75, 1.25, 1.25, 'F');
+              }
+            }
+
+            const textX = bulletX + 4.5;
             renderStyledWrappedLine({
-              text: bulletMatch[2],
-              xStart: marginX + 7,
-              availableWidth: maxLineWidth - 7,
+              text: item.content,
+              xStart: textX,
+              availableWidth: Math.max(40, maxLineWidth - (textX - marginX)),
               fontSize: 10.5,
               lineHeight: 5.1,
               color: [41, 41, 41],
@@ -789,28 +923,9 @@ export async function exportDocumentToPdf(options: ExportOptions): Promise<Blob>
             continue;
           }
 
-          const numberedMatch = line.match(/^(\d+[.)])\s+(.+)$/);
-          if (numberedMatch) {
-            ensureSpace(5.2);
-            doc.setFont('Roboto', 'bold');
-            doc.setFontSize(10.5);
-            doc.setTextColor(15, 43, 70);
-            doc.text(numberedMatch[1], marginX + 1.5, y);
-            const mWidth = Math.max(6, doc.getTextWidth(numberedMatch[1]) + 2);
+          if (item.kind === 'image') {
             renderStyledWrappedLine({
-              text: numberedMatch[2],
-              xStart: marginX + 1.5 + mWidth,
-              availableWidth: maxLineWidth - (1.5 + mWidth),
-              fontSize: 10.5,
-              lineHeight: 5.1,
-              color: [41, 41, 41],
-            });
-            continue;
-          }
-
-          if (/^\[Imagen\s+\d+(?::[^\]]*)?\]$/i.test(line)) {
-            renderStyledWrappedLine({
-              text: line,
+              text: item.trimmed,
               xStart: marginX,
               availableWidth: maxLineWidth,
               fontSize: 9.8,
@@ -822,7 +937,7 @@ export async function exportDocumentToPdf(options: ExportOptions): Promise<Blob>
           }
 
           renderStyledWrappedLine({
-            text: line,
+            text: item.trimmed,
             xStart: marginX,
             availableWidth: maxLineWidth,
             fontSize: 10.5,

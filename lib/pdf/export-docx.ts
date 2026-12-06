@@ -4,6 +4,10 @@ import {
   formatHeadingWithLevelPrefix,
   type ExportOptions,
 } from '@/lib/pdf/export-pdf';
+import {
+  getBulletGlyphForLevel,
+  parseSectionLines,
+} from '@/lib/translation/list-utils';
 
 function decodeDataUrl(dataUrl: string): {
   bytes: Uint8Array;
@@ -323,21 +327,16 @@ export async function exportDocumentToDocx(options: ExportOptions): Promise<Blob
       })
     );
 
-    for (const rawPara of entry.paragraphs) {
-      const trimmed = rawPara.trim();
-      if (!trimmed) continue;
+    const parsedEntryParagraphs = parseSectionLines(entry.paragraphs);
+    for (const parsedLines of parsedEntryParagraphs) {
+      for (const item of parsedLines) {
+        if (item.kind === 'empty') continue;
 
-      const internalLines = trimmed.split('\n');
-      for (const rawLine of internalLines) {
-        const line = rawLine.trim();
-        if (!line) continue;
-
-        const subheadingMatch = line.match(/^(#{1,6})\s+(.+)$/);
-        if (subheadingMatch) {
-          const subLevel = Math.min(4, subheadingMatch[1].length) as 1 | 2 | 3 | 4;
+        if (item.kind === 'heading') {
+          const subLevel = item.headingLevel ?? 1;
           const subStyle = DOCX_HEADING_SCALE[subLevel];
           const subText = formatHeadingWithLevelPrefix(
-            subheadingMatch[2],
+            item.content,
             subLevel,
             includeLabels
           );
@@ -356,12 +355,34 @@ export async function exportDocumentToDocx(options: ExportOptions): Promise<Blob
           continue;
         }
 
-        const bulletMatch = line.match(/^([•\-*])\s+(.+)$/);
-        if (bulletMatch) {
-          const marker = bulletMatch[1] === '-' ? '–' : '•';
+        if (item.kind === 'list') {
+          const cappedLevel = Math.min(item.level, 7);
+          const leftIndent = 420 + cappedLevel * 360;
+
+          if (item.listType === 'numbered') {
+            children.push(
+              new Paragraph({
+                indent: { left: leftIndent, hanging: 260 },
+                spacing: { after: 90, line: 276 },
+                children: [
+                  new TextRun({
+                    text: `${item.marker} `,
+                    bold: true,
+                    size: 22,
+                    color: '0F2B46',
+                    font: BODY_FONT,
+                  }),
+                  ...makeInlineRuns(item.content, { sizeHalfPt: 22 }),
+                ],
+              })
+            );
+            continue;
+          }
+
+          const marker = item.isDash ? '–' : getBulletGlyphForLevel(item.level);
           children.push(
             new Paragraph({
-              indent: { left: 420, hanging: 220 },
+              indent: { left: leftIndent, hanging: 220 },
               spacing: { after: 90, line: 276 },
               children: [
                 new TextRun({
@@ -371,41 +392,20 @@ export async function exportDocumentToDocx(options: ExportOptions): Promise<Blob
                   color: '0F2B46',
                   font: BODY_FONT,
                 }),
-                ...makeInlineRuns(bulletMatch[2], { sizeHalfPt: 22 }),
+                ...makeInlineRuns(item.content, { sizeHalfPt: 22 }),
               ],
             })
           );
           continue;
         }
 
-        const numberedMatch = line.match(/^(\d+[.)])\s+(.+)$/);
-        if (numberedMatch) {
-          children.push(
-            new Paragraph({
-              indent: { left: 420, hanging: 260 },
-              spacing: { after: 90, line: 276 },
-              children: [
-                new TextRun({
-                  text: `${numberedMatch[1]} `,
-                  bold: true,
-                  size: 22,
-                  color: '0F2B46',
-                  font: BODY_FONT,
-                }),
-                ...makeInlineRuns(numberedMatch[2], { sizeHalfPt: 22 }),
-              ],
-            })
-          );
-          continue;
-        }
-
-        if (/^\[Imagen\s+\d+(?::[^\]]*)?\]$/i.test(line)) {
+        if (item.kind === 'image') {
           children.push(
             new Paragraph({
               spacing: { before: 80, after: 110 },
               children: [
                 new TextRun({
-                  text: line,
+                  text: item.trimmed,
                   italics: true,
                   size: 20,
                   color: '6F6F6F',
@@ -420,7 +420,7 @@ export async function exportDocumentToDocx(options: ExportOptions): Promise<Blob
         children.push(
           new Paragraph({
             spacing: { after: 140, line: 276 },
-            children: makeInlineRuns(line, { sizeHalfPt: 22 }),
+            children: makeInlineRuns(item.trimmed, { sizeHalfPt: 22 }),
           })
         );
       }

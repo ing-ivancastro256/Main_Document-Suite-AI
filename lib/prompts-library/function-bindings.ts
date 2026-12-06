@@ -66,7 +66,7 @@ export const AI_FUNCTION_DEFINITIONS: AIFunctionDefinition[] = [
     moduleName: 'Análisis y Traducción',
     moduleHref: '/traducir',
     description:
-      'Detecta idioma, tema, resumen ejecutivo, metodología, cliente ideal y secciones por página.',
+      'Detecta idioma, tema, resumen ejecutivo, persona (cliente ideal), problema, promesa, solución/método y secciones por página.',
     defaultPromptSlug: 'doc-analysis-prompt',
     recommendedCategory: 'Análisis y Traducción',
   },
