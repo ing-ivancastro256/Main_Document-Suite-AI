@@ -1,5 +1,6 @@
+import { parseInlineMarkdownSpans } from '@/lib/guion-yt/export';
 import {
-  formatMeaningParens,
+  applyOriginalTermParens,
   getFullSectionText,
   splitIntoParagraphs,
   stripInlineMarkdown,
@@ -17,17 +18,170 @@ export interface ExportOptions {
   sections: DocumentSection[];
   blocks: TranslationBlock[];
   title: string;
+  subtitle?: string;
   author?: string;
   targetLanguage: string;
   onlyTranslated: boolean;
   includeMeaningParens: boolean;
+  includeHeadingLabels?: boolean;
   coverMode: CoverMode;
   includeToc: boolean;
 }
 
 export interface ExportSectionEntry {
   section: DocumentSection;
+  displayTitle: string;
   paragraphs: string[];
+}
+
+export function formatHeadingWithLevelPrefix(
+  text: string,
+  level: 1 | 2 | 3 | 4,
+  includeHeadingLabels?: boolean
+): string {
+  const clean = text.trim();
+  if (!clean) return clean;
+  const withoutExisting = clean.replace(/^\(H[1-4]\)\s*/i, '').trim();
+  if (!includeHeadingLabels) return withoutExisting;
+  return `(H${level}) ${withoutExisting}`;
+}
+
+export function looksUntranslatedHeadingText(
+  text: string,
+  sourceTitle?: string
+): boolean {
+  const clean = stripInlineMarkdown(text)
+    .replace(/^\(H[1-4]\)\s*/i, '')
+    .trim();
+  if (!clean) return true;
+
+  if (
+    /^(?:chapter|part|table of contents|contents|cover|book cover|title page|introduction|conclusion|preface|prologue|epilogue|appendix|disclaimer|acknowledgements?|about the author)\b/i.test(
+      clean
+    )
+  ) {
+    return true;
+  }
+
+  if (sourceTitle?.trim()) {
+    const normClean = clean.toLowerCase().replace(/\s+/g, ' ').trim();
+    const normSource = sourceTitle
+      .toLowerCase()
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (
+      normClean === normSource &&
+      normSource.split(/\s+/).length >= 2 &&
+      !/^(?:portada|cap[ií]tulo|parte|introducci[oó]n|conclusi[oó]n|[ií]ndice|anexo|prefacio|pr[oó]logo|ep[ií]logo)\b/i.test(
+        normClean
+      )
+    ) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+function isTranslatedOpeningHeading(
+  firstLine: string,
+  section: DocumentSection
+): { heading: string } | null {
+  const trimmed = firstLine.trim();
+  if (!trimmed) return null;
+
+  // 1. Explicit Markdown heading (# ...)
+  const mdHeading = trimmed.match(/^#{1,6}\s+(.+)$/);
+  if (mdHeading) {
+    const clean = stripInlineMarkdown(mdHeading[1])
+      .replace(/^\(H[1-4]\)\s*/i, '')
+      .trim();
+    if (clean && !/^[\p{Ll},;:)\]}»”]/u.test(clean)) return { heading: clean };
+  }
+
+  // 2. Entire line wrapped in bold (**...** or __...__) without internal split spans
+  const boldLine =
+    trimmed.match(/^\*\*([^*\n]+)\*\*$/) || trimmed.match(/^__([^_\n]+)__$/);
+  if (boldLine) {
+    const clean = stripInlineMarkdown(boldLine[1])
+      .replace(/^\(H[1-4]\)\s*/i, '')
+      .trim();
+    if (
+      clean &&
+      clean.length <= 160 &&
+      !/^[\p{Ll},;:)\]}»”]/u.test(clean) &&
+      !/[.,;]$/.test(clean)
+    ) {
+      return { heading: clean };
+    }
+  }
+
+  // 3. Explicit structural heading when sourceHeading existed on the section
+  const cleanPlain = stripInlineMarkdown(trimmed)
+    .replace(/^\(H[1-4]\)\s*/i, '')
+    .trim();
+  if (!cleanPlain || cleanPlain.length > 140) return null;
+
+  const looksLikeChapterLabel =
+    /^(?:parte|part|cap[ií]tulo|chapter|cap\.?|secci[oó]n|section|anexo|ap[eé]ndice|appendix)\s+(?:\d+|[IVXLCDM]+|[A-Z])\b/i.test(
+      cleanPlain
+    );
+  if (looksLikeChapterLabel) {
+    return { heading: cleanPlain };
+  }
+
+  if (section.sourceHeading?.trim()) {
+    const hasMultiSentencePunctuation = /[.!?]\s+\S/.test(cleanPlain);
+    if (!hasMultiSentencePunctuation && !cleanPlain.endsWith('.')) {
+      return { heading: cleanPlain };
+    }
+  }
+
+  return null;
+}
+
+function extractDisplayTitleAndBody(
+  section: DocumentSection,
+  rawParagraphs: string[]
+): { displayTitle: string; paragraphs: string[] } {
+  const fallbackTitle = section.translatedTitle?.trim() || section.title;
+
+  if (section.type === 'portada') {
+    const coverTitle = section.translatedTitle?.trim() || 'Portada';
+    return {
+      displayTitle: coverTitle,
+      paragraphs: rawParagraphs,
+    };
+  }
+
+  if (rawParagraphs.length === 0) {
+    return { displayTitle: fallbackTitle, paragraphs: [] };
+  }
+
+  const firstPara = rawParagraphs[0].trim();
+  const lines = firstPara.split('\n');
+  const firstLine = lines[0]?.trim() ?? '';
+  const detected = isTranslatedOpeningHeading(firstLine, section);
+
+  if (!detected) {
+    return { displayTitle: fallbackTitle, paragraphs: rawParagraphs };
+  }
+
+  const resolvedTitle =
+    section.translatedTitle?.trim() &&
+    looksUntranslatedHeadingText(detected.heading, section.title)
+      ? section.translatedTitle.trim()
+      : detected.heading;
+
+  const remainingFirstLines = lines.slice(1).join('\n').trim();
+  const restParagraphs = remainingFirstLines
+    ? [remainingFirstLines, ...rawParagraphs.slice(1)]
+    : rawParagraphs.slice(1);
+
+  return {
+    displayTitle: resolvedTitle,
+    paragraphs: restParagraphs,
+  };
 }
 
 export function buildExportSections(options: ExportOptions): ExportSectionEntry[] {
@@ -58,21 +212,28 @@ export function buildExportSections(options: ExportOptions): ExportSectionEntry[
           const src = blk.sourceParagraphs[i] ?? '';
           const tgt = blk.translatedParagraphs[i] ?? '';
           if (!tgt.trim() && !src.trim()) continue;
-          if (options.includeMeaningParens && src.trim() && tgt.trim()) {
-            paragraphs.push(formatMeaningParens(src, tgt));
-          } else {
-            paragraphs.push(tgt.trim() || src.trim());
-          }
+          const baseText = tgt.trim() || src.trim();
+          paragraphs.push(
+            applyOriginalTermParens(baseText, options.includeMeaningParens)
+          );
         }
       }
       if (paragraphs.length > 0) {
-        result.push({ section, paragraphs });
+        const { displayTitle, paragraphs: bodyParagraphs } =
+          extractDisplayTitleAndBody(section, paragraphs);
+        result.push({ section, displayTitle, paragraphs: bodyParagraphs });
       }
     } else if (!options.onlyTranslated) {
-      const rawText = getFullSectionText(options.document.pages, section);
+      const rawText = getFullSectionText(
+        options.document.pages,
+        section,
+        options.sections
+      );
       const paragraphs = splitIntoParagraphs(rawText);
       if (paragraphs.length > 0) {
-        result.push({ section, paragraphs });
+        const { displayTitle, paragraphs: bodyParagraphs } =
+          extractDisplayTitleAndBody(section, paragraphs);
+        result.push({ section, displayTitle, paragraphs: bodyParagraphs });
       }
     }
   }
@@ -80,31 +241,79 @@ export function buildExportSections(options: ExportOptions): ExportSectionEntry[
   return result;
 }
 
+function applyHeadingLabelsInsideParagraph(
+  para: string,
+  includeHeadingLabels?: boolean,
+  mode: 'markdown' | 'plain' = 'markdown'
+): string {
+  return para
+    .split('\n')
+    .map((line) => {
+      const m = line.trim().match(/^(#{1,6})\s+(.+)$/);
+      if (!m) {
+        return mode === 'plain' ? stripInlineMarkdown(line) : line;
+      }
+      const level = Math.min(4, m[1].length) as 1 | 2 | 3 | 4;
+      const body =
+        mode === 'plain' ? stripInlineMarkdown(m[2]) : m[2].trim();
+      const labeled = formatHeadingWithLevelPrefix(
+        body,
+        level,
+        includeHeadingLabels
+      );
+      return mode === 'plain' ? labeled : `${'#'.repeat(level)} ${labeled}`;
+    })
+    .join('\n');
+}
+
 export function buildExportMarkdown(options: ExportOptions): string {
   const entries = buildExportSections(options);
   const lines: string[] = [];
+  const includeLabels = Boolean(options.includeHeadingLabels);
 
-  lines.push(`# ${options.title}`);
-  if (options.author?.trim()) {
-    lines.push(`*${options.author.trim()}*`);
+  if (options.coverMode !== 'blank') {
+    lines.push(
+      `# ${formatHeadingWithLevelPrefix(options.title, 1, includeLabels)}`
+    );
+    if (options.subtitle?.trim()) {
+      lines.push(
+        `## ${formatHeadingWithLevelPrefix(options.subtitle.trim(), 2, includeLabels)}`
+      );
+    }
+    if (options.author?.trim()) {
+      lines.push(`*${options.author.trim()}*`);
+    }
+    lines.push(`Idioma destino: ${options.targetLanguage}`);
+    lines.push('');
   }
-  lines.push(`Idioma destino: ${options.targetLanguage}`);
-  lines.push('');
 
   if (options.includeToc && entries.length > 0) {
     lines.push('## Índice');
     entries.forEach((entry, idx) => {
-      lines.push(`${idx + 1}. ${entry.section.title}`);
+      const level = (entry.section.level ?? 1) as 1 | 2 | 3 | 4;
+      const indent = level > 1 ? '  '.repeat(level - 1) : '';
+      const tocLabel = formatHeadingWithLevelPrefix(
+        entry.displayTitle,
+        level,
+        includeLabels
+      );
+      lines.push(`${indent}${idx + 1}. ${tocLabel}`);
     });
     lines.push('');
   }
 
   for (const entry of entries) {
-    const prefix = entry.section.level === 1 ? '##' : entry.section.level === 2 ? '###' : '####';
-    lines.push(`${prefix} ${entry.section.title}`);
+    const level = (entry.section.level ?? 1) as 1 | 2 | 3 | 4;
+    const prefix = '#'.repeat(Math.min(4, Math.max(1, level)));
+    const secLabel = formatHeadingWithLevelPrefix(
+      entry.displayTitle,
+      level,
+      includeLabels
+    );
+    lines.push(`${prefix} ${secLabel}`);
     lines.push('');
     for (const p of entry.paragraphs) {
-      lines.push(p);
+      lines.push(applyHeadingLabelsInsideParagraph(p, includeLabels, 'markdown'));
       lines.push('');
     }
   }
@@ -115,20 +324,45 @@ export function buildExportMarkdown(options: ExportOptions): string {
 export function buildExportPlainText(options: ExportOptions): string {
   const entries = buildExportSections(options);
   const lines: string[] = [];
+  const includeLabels = Boolean(options.includeHeadingLabels);
 
-  lines.push(options.title.toUpperCase());
-  if (options.author?.trim()) {
-    lines.push(options.author.trim());
+  if (options.coverMode !== 'blank') {
+    lines.push(
+      formatHeadingWithLevelPrefix(
+        options.title.toUpperCase(),
+        1,
+        includeLabels
+      )
+    );
+    if (options.subtitle?.trim()) {
+      lines.push(
+        formatHeadingWithLevelPrefix(
+          options.subtitle.trim(),
+          2,
+          includeLabels
+        )
+      );
+    }
+    if (options.author?.trim()) {
+      lines.push(options.author.trim());
+    }
+    lines.push(`Idioma destino: ${options.targetLanguage}`);
+    lines.push('');
+    lines.push('='.repeat(48));
+    lines.push('');
   }
-  lines.push(`Idioma destino: ${options.targetLanguage}`);
-  lines.push('');
-  lines.push('='.repeat(48));
-  lines.push('');
 
   if (options.includeToc && entries.length > 0) {
     lines.push('ÍNDICE');
     entries.forEach((entry, idx) => {
-      lines.push(`${idx + 1}. ${entry.section.title}`);
+      const level = (entry.section.level ?? 1) as 1 | 2 | 3 | 4;
+      const indent = level > 1 ? '  '.repeat(level - 1) : '';
+      const tocLabel = formatHeadingWithLevelPrefix(
+        entry.displayTitle,
+        level,
+        includeLabels
+      );
+      lines.push(`${indent}${idx + 1}. ${tocLabel}`);
     });
     lines.push('');
     lines.push('-'.repeat(48));
@@ -136,11 +370,19 @@ export function buildExportPlainText(options: ExportOptions): string {
   }
 
   for (const entry of entries) {
-    lines.push(entry.section.title);
-    lines.push('-'.repeat(Math.min(48, Math.max(8, entry.section.title.length))));
+    const level = (entry.section.level ?? 1) as 1 | 2 | 3 | 4;
+    const secLabel = formatHeadingWithLevelPrefix(
+      entry.displayTitle,
+      level,
+      includeLabels
+    );
+    lines.push(secLabel);
+    lines.push(
+      '-'.repeat(Math.min(48, Math.max(8, secLabel.length)))
+    );
     lines.push('');
     for (const p of entry.paragraphs) {
-      lines.push(stripInlineMarkdown(p));
+      lines.push(applyHeadingLabelsInsideParagraph(p, includeLabels, 'plain'));
       lines.push('');
     }
   }
@@ -227,6 +469,108 @@ export async function exportDocumentToPdf(options: ExportOptions): Promise<Blob>
 
     let y = marginTop;
 
+    const ensureSpace = (neededHeight: number) => {
+      if (y + neededHeight > pageHeight - marginBottom) {
+        doc.addPage();
+        y = marginTop;
+      }
+    };
+
+    const applyFont = (bold: boolean, italic: boolean, fontSize: number) => {
+      const style = bold ? 'bold' : italic ? 'italic' : 'normal';
+      doc.setFont('Roboto', style);
+      doc.setFontSize(fontSize);
+    };
+
+    interface StyledChunk {
+      text: string;
+      bold: boolean;
+      italic: boolean;
+      width: number;
+    }
+
+    const renderStyledWrappedLine = (params: {
+      text: string;
+      xStart: number;
+      availableWidth: number;
+      fontSize: number;
+      lineHeight: number;
+      color: [number, number, number];
+      forceBold?: boolean;
+      forceItalic?: boolean;
+    }) => {
+      const spans = parseInlineMarkdownSpans(params.text, {
+        bold: params.forceBold,
+        italic: params.forceItalic,
+      });
+
+      const tokens: StyledChunk[] = [];
+      for (const span of spans) {
+        applyFont(span.bold, span.italic, params.fontSize);
+        const pieces = span.text.split(/(\s+)/);
+        for (const piece of pieces) {
+          if (!piece) continue;
+          tokens.push({
+            text: piece,
+            bold: span.bold,
+            italic: span.italic,
+            width: doc.getTextWidth(piece),
+          });
+        }
+      }
+
+      const lines: StyledChunk[][] = [];
+      let currentLine: StyledChunk[] = [];
+      let currentWidth = 0;
+
+      for (const token of tokens) {
+        const isWhitespace = /^\s+$/.test(token.text);
+        if (isWhitespace && currentLine.length === 0) continue;
+
+        if (
+          !isWhitespace &&
+          currentLine.length > 0 &&
+          currentWidth + token.width > params.availableWidth
+        ) {
+          while (
+            currentLine.length > 0 &&
+            /^\s+$/.test(currentLine[currentLine.length - 1].text)
+          ) {
+            currentLine.pop();
+          }
+          lines.push(currentLine);
+          currentLine = [token];
+          currentWidth = token.width;
+        } else {
+          currentLine.push(token);
+          currentWidth += token.width;
+        }
+      }
+      if (currentLine.length > 0) {
+        while (
+          currentLine.length > 0 &&
+          /^\s+$/.test(currentLine[currentLine.length - 1].text)
+        ) {
+          currentLine.pop();
+        }
+        if (currentLine.length > 0) {
+          lines.push(currentLine);
+        }
+      }
+
+      for (const lineTokens of lines) {
+        ensureSpace(params.lineHeight);
+        let cursorX = params.xStart;
+        for (const tk of lineTokens) {
+          applyFont(tk.bold, tk.italic, params.fontSize);
+          doc.setTextColor(params.color[0], params.color[1], params.color[2]);
+          doc.text(tk.text, cursorX, y);
+          cursorX += tk.width;
+        }
+        y += params.lineHeight;
+      }
+    };
+
     const addFooterPageNumber = (pageNum: number) => {
       doc.setFont('Roboto', 'normal');
       doc.setFontSize(9);
@@ -234,16 +578,31 @@ export async function exportDocumentToPdf(options: ExportOptions): Promise<Blob>
       doc.text(String(pageNum), pageWidth / 2, pageHeight - 10, { align: 'center' });
     };
 
-    // Cover page
+    // Cover page (keep original graphic cover in full color without translating)
     if (options.coverMode === 'graphic' && options.document.coverDataUrl) {
       try {
+        const imgProps = doc.getImageProperties(options.document.coverDataUrl);
+        const maxCoverW = pageWidth - marginX * 2;
+        const maxCoverH = pageHeight - marginTop - marginBottom;
+        const aspect =
+          imgProps.width > 0 && imgProps.height > 0
+            ? imgProps.width / imgProps.height
+            : 1 / 1.35;
+        let renderW = maxCoverW;
+        let renderH = renderW / aspect;
+        if (renderH > maxCoverH) {
+          renderH = maxCoverH;
+          renderW = renderH * aspect;
+        }
+        const offsetX = marginX + (maxCoverW - renderW) / 2;
+        const offsetY = marginTop + (maxCoverH - renderH) / 2;
         doc.addImage(
           options.document.coverDataUrl,
           'JPEG',
-          marginX,
-          marginTop,
-          maxLineWidth,
-          maxLineWidth * 1.35
+          offsetX,
+          offsetY,
+          renderW,
+          renderH
         );
       } catch {
         doc.setFont('Roboto', 'bold');
@@ -261,6 +620,18 @@ export async function exportDocumentToPdf(options: ExportOptions): Promise<Blob>
       doc.text(titleLines, marginX, 75);
       let coverY = 75 + titleLines.length * 10 + 8;
 
+      if (options.subtitle?.trim()) {
+        doc.setFont('Roboto', 'normal');
+        doc.setFontSize(14);
+        doc.setTextColor(65, 75, 90);
+        const subLines = doc.splitTextToSize(
+          options.subtitle.trim(),
+          maxLineWidth
+        ) as string[];
+        doc.text(subLines, marginX, coverY);
+        coverY += subLines.length * 6.5 + 6;
+      }
+
       if (options.author?.trim()) {
         doc.setFont('Roboto', 'italic');
         doc.setFontSize(13);
@@ -276,14 +647,15 @@ export async function exportDocumentToPdf(options: ExportOptions): Promise<Blob>
       doc.addPage();
       y = marginTop;
     } else {
-      // blank coverMode -> start directly with TOC or content
       y = marginTop;
     }
 
-    // TOC page(s)
+    const includeLabels = Boolean(options.includeHeadingLabels);
+
+    // TOC page(s) using translated chapter titles in Spanish
     if (options.includeToc && entries.length > 0) {
       doc.setFont('Roboto', 'bold');
-      doc.setFontSize(16);
+      doc.setFontSize(18);
       doc.setTextColor(15, 43, 70);
       doc.text('Índice', marginX, y);
       y += 10;
@@ -292,9 +664,14 @@ export async function exportDocumentToPdf(options: ExportOptions): Promise<Blob>
       doc.setFontSize(10.5);
 
       for (const entry of entries) {
-        const label = entry.section.title;
+        const level = (entry.section.level ?? 1) as 1 | 2 | 3 | 4;
+        const label = formatHeadingWithLevelPrefix(
+          entry.displayTitle,
+          level,
+          includeLabels
+        );
         const pageStr = String(tocPageNumbers.get(entry.section.id) ?? '—');
-        const indent = entry.section.level === 1 ? 0 : entry.section.level === 2 ? 5 : 10;
+        const indent = (level - 1) * 5;
         const wrapped = doc.splitTextToSize(label, maxLineWidth - indent - 16) as string[];
         const blockHeight = wrapped.length * 5.2 + 2;
 
@@ -314,61 +691,146 @@ export async function exportDocumentToPdf(options: ExportOptions): Promise<Blob>
       y = marginTop;
     }
 
-    const ensureSpace = (neededHeight: number) => {
-      if (y + neededHeight > pageHeight - marginBottom) {
-        doc.addPage();
-        y = marginTop;
-      }
+    const PDF_HEADING_SCALE: Record<
+      1 | 2 | 3 | 4,
+      { fontSize: number; lineHeight: number; color: [number, number, number]; topGap: number }
+    > = {
+      // 18pt = 24px, 15pt = 20px, 12pt = 16px, 10.5pt = 14px bold
+      1: { fontSize: 18, lineHeight: 8.2, color: [15, 43, 70], topGap: 2.5 },
+      2: { fontSize: 15, lineHeight: 7.0, color: [20, 35, 55], topGap: 2.2 },
+      3: { fontSize: 12, lineHeight: 5.8, color: [31, 41, 55], topGap: 1.8 },
+      4: { fontSize: 10.5, lineHeight: 5.1, color: [15, 43, 70], topGap: 1.4 },
     };
 
-    // Sections body
+    // Sections body: continuous flow without forced page breaks between chapters
     for (let sIdx = 0; sIdx < entries.length; sIdx += 1) {
       const entry = entries[sIdx];
-      if (sIdx > 0 && entry.section.level === 1) {
-        doc.addPage();
-        y = marginTop;
+      if (sIdx > 0) {
+        y += 6.5;
       }
 
-      ensureSpace(16);
+      const secLevel = (entry.section.level ?? 1) as 1 | 2 | 3 | 4;
+      const secStyle = PDF_HEADING_SCALE[secLevel];
+      const sectionHeadingText = formatHeadingWithLevelPrefix(
+        entry.displayTitle,
+        secLevel,
+        includeLabels
+      );
+
+      doc.setFont('Roboto', 'bold');
+      doc.setFontSize(secStyle.fontSize);
+      const headingLines = doc.splitTextToSize(
+        sectionHeadingText,
+        maxLineWidth
+      ) as string[];
+      const minBlockNeeded = headingLines.length * secStyle.lineHeight + 16;
+      ensureSpace(minBlockNeeded);
+
       const currentPage = doc.getNumberOfPages();
       sectionPages.set(entry.section.id, currentPage);
 
       doc.setFont('Roboto', 'bold');
-      doc.setFontSize(entry.section.level === 1 ? 15 : entry.section.level === 2 ? 13 : 11.5);
-      doc.setTextColor(15, 43, 70);
-      const headingLines = doc.splitTextToSize(entry.section.title, maxLineWidth) as string[];
-      doc.text(headingLines, marginX, y);
-      y += headingLines.length * 6.5 + 4;
+      doc.setFontSize(secStyle.fontSize);
+      doc.setTextColor(secStyle.color[0], secStyle.color[1], secStyle.color[2]);
+      for (const hLine of headingLines) {
+        doc.text(hLine, marginX, y);
+        y += secStyle.lineHeight;
+      }
+      y += 3.5;
 
       for (const rawPara of entry.paragraphs) {
         const trimmed = rawPara.trim();
         if (!trimmed) continue;
 
-        const isSubheading = /^#{1,4}\s+/.test(trimmed);
-        const cleanText = stripInlineMarkdown(trimmed);
+        const internalLines = trimmed.split('\n');
+        for (const rawLine of internalLines) {
+          const line = rawLine.trim();
+          if (!line) continue;
 
-        if (isSubheading) {
-          doc.setFont('Roboto', 'bold');
-          doc.setFontSize(11.5);
-          doc.setTextColor(41, 41, 41);
-          const lines = doc.splitTextToSize(cleanText, maxLineWidth) as string[];
-          ensureSpace(lines.length * 5.5 + 4);
-          doc.text(lines, marginX, y);
-          y += lines.length * 5.5 + 3.5;
-        } else {
-          doc.setFont('Roboto', 'normal');
-          doc.setFontSize(10.5);
-          doc.setTextColor(41, 41, 41);
-          const lines = doc.splitTextToSize(cleanText, maxLineWidth) as string[];
-          const lineHeight = 5.1;
-
-          for (const line of lines) {
-            ensureSpace(lineHeight);
-            doc.text(line, marginX, y);
-            y += lineHeight;
+          const subheadingMatch = line.match(/^(#{1,6})\s+(.+)$/);
+          if (subheadingMatch) {
+            const subLevel = Math.min(4, subheadingMatch[1].length) as 1 | 2 | 3 | 4;
+            const subStyle = PDF_HEADING_SCALE[subLevel];
+            const subText = formatHeadingWithLevelPrefix(
+              subheadingMatch[2],
+              subLevel,
+              includeLabels
+            );
+            y += subStyle.topGap;
+            renderStyledWrappedLine({
+              text: subText,
+              xStart: marginX,
+              availableWidth: maxLineWidth,
+              fontSize: subStyle.fontSize,
+              lineHeight: subStyle.lineHeight,
+              color: subStyle.color,
+              forceBold: true,
+            });
+            y += 1.0;
+            continue;
           }
-          y += 3.2;
+
+          const bulletMatch = line.match(/^([•\-*])\s+(.+)$/);
+          if (bulletMatch) {
+            const marker = bulletMatch[1] === '-' ? '-' : '•';
+            ensureSpace(5.2);
+            doc.setFont('Roboto', 'bold');
+            doc.setFontSize(10.5);
+            doc.setTextColor(15, 43, 70);
+            doc.text(marker, marginX + 2.5, y);
+            renderStyledWrappedLine({
+              text: bulletMatch[2],
+              xStart: marginX + 7,
+              availableWidth: maxLineWidth - 7,
+              fontSize: 10.5,
+              lineHeight: 5.1,
+              color: [41, 41, 41],
+            });
+            continue;
+          }
+
+          const numberedMatch = line.match(/^(\d+[.)])\s+(.+)$/);
+          if (numberedMatch) {
+            ensureSpace(5.2);
+            doc.setFont('Roboto', 'bold');
+            doc.setFontSize(10.5);
+            doc.setTextColor(15, 43, 70);
+            doc.text(numberedMatch[1], marginX + 1.5, y);
+            const mWidth = Math.max(6, doc.getTextWidth(numberedMatch[1]) + 2);
+            renderStyledWrappedLine({
+              text: numberedMatch[2],
+              xStart: marginX + 1.5 + mWidth,
+              availableWidth: maxLineWidth - (1.5 + mWidth),
+              fontSize: 10.5,
+              lineHeight: 5.1,
+              color: [41, 41, 41],
+            });
+            continue;
+          }
+
+          if (/^\[Imagen\s+\d+(?::[^\]]*)?\]$/i.test(line)) {
+            renderStyledWrappedLine({
+              text: line,
+              xStart: marginX,
+              availableWidth: maxLineWidth,
+              fontSize: 9.8,
+              lineHeight: 5.0,
+              color: [111, 111, 111],
+              forceItalic: true,
+            });
+            continue;
+          }
+
+          renderStyledWrappedLine({
+            text: line,
+            xStart: marginX,
+            availableWidth: maxLineWidth,
+            fontSize: 10.5,
+            lineHeight: 5.1,
+            color: [41, 41, 41],
+          });
         }
+        y += 3.2;
       }
     }
 

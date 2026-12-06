@@ -3,24 +3,32 @@
 import * as React from 'react';
 import { AppLink } from '@/components/ui/AppLink';
 import {
-  Activity,
-  BookMarked,
-  FilePlus2,
-  Files,
-  FolderKanban,
-  GitCompare,
+  BookText,
+  Captions,
+  ChevronDown,
+  ChevronRight,
+  FileVideo,
+  FlaskConical,
   Home,
+  Languages,
+  Layers,
   Menu,
   Moon,
   PanelLeftClose,
   PanelLeftOpen,
   Palette,
+  Search,
   Settings,
+  SlidersHorizontal,
   Sun,
-  Wrench,
   X,
 } from 'lucide-react';
 import { useApp } from '@/components/providers/AppProviders';
+import {
+  DEFAULT_GUION_YT_MODULE_TITLE,
+  GUION_YT_MODULE_TITLE_EVENT,
+  loadGuionYtModuleTitle,
+} from '@/lib/guion-yt/config';
 import { cn } from '@/lib/utils';
 
 interface NavItem {
@@ -30,32 +38,126 @@ interface NavItem {
   matchPrefix?: string;
 }
 
-const NAV_ITEMS: NavItem[] = [
+const PRIMARY_NAV_ITEMS: NavItem[] = [
   { href: '/', label: 'Inicio', icon: Home },
-  { href: '/proyectos', label: 'Proyectos', icon: FolderKanban, matchPrefix: '/proyectos' },
-  { href: '/biblioteca', label: 'Biblioteca', icon: Files, matchPrefix: '/biblioteca' },
-  { href: '/glosarios', label: 'Glosarios', icon: BookMarked, matchPrefix: '/glosarios' },
-  { href: '/versiones', label: 'Versiones', icon: GitCompare, matchPrefix: '/versiones' },
-  { href: '/utilidades', label: 'Utilidades PDF', icon: Wrench, matchPrefix: '/utilidades' },
-  { href: '/branding', label: 'Extractor de branding', icon: Palette, matchPrefix: '/branding' },
-  { href: '/actividad', label: 'Actividad', icon: Activity, matchPrefix: '/actividad' },
-  { href: '/configuracion', label: 'Configuración', icon: Settings, matchPrefix: '/configuracion' },
+  { href: '/buscador', label: 'Buscador', icon: Search, matchPrefix: '/buscador' },
+  { href: '/traducir', label: 'Traducir documento', icon: Languages, matchPrefix: '/traducir' },
+  { href: '/reingenieria', label: 'Reingeniería persuasiva', icon: FlaskConical, matchPrefix: '/reingenieria' },
+  { href: '/branding', label: 'Extractor de Branding', icon: Palette, matchPrefix: '/branding' },
+  { href: '/guion-yt', label: DEFAULT_GUION_YT_MODULE_TITLE, icon: FileVideo, matchPrefix: '/guion-yt' },
+  { href: '/extractor-yt', label: 'Extractor YT Contenido', icon: Captions, matchPrefix: '/extractor-yt' },
+  { href: '/pdf-multifuente', label: 'PDF multifuentes', icon: Layers, matchPrefix: '/pdf-multifuente' },
 ];
+
+const PROMPT_SUB_ITEMS: NavItem[] = [
+  { href: '/biblioteca-prompts', label: 'Biblioteca de prompts', icon: BookText, matchPrefix: '/biblioteca-prompts' },
+  { href: '/prompts-activos', label: 'Prompts por función', icon: SlidersHorizontal, matchPrefix: '/prompts-activos' },
+];
+
+const SETTINGS_NAV_ITEM: NavItem = {
+  href: '/configuracion',
+  label: 'Configuración',
+  icon: Settings,
+  matchPrefix: '/configuracion',
+};
 
 export function AppShell({ children }: { children: React.ReactNode }) {
   const { preferences, toggleTheme, toggleSidebar, currentHref } = useApp();
   const [mobileOpen, setMobileOpen] = React.useState(false);
+  const [guionYtTitle, setGuionYtTitle] = React.useState(DEFAULT_GUION_YT_MODULE_TITLE);
 
-  const collapsed = preferences.sidebarCollapsed;
-  const isDark = preferences.theme === 'dark';
   const pathname = React.useMemo(() => {
     const q = currentHref.indexOf('?');
     return (q >= 0 ? currentHref.slice(0, q) : currentHref) || '/';
   }, [currentHref]);
 
+  const isOnPromptRoute =
+    pathname.startsWith('/biblioteca-prompts') ||
+    pathname.startsWith('/prompts-activos');
+
+  const [promptsMenuOpen, setPromptsMenuOpen] = React.useState<boolean>(
+    () => isOnPromptRoute
+  );
+
+  React.useEffect(() => {
+    if (!isOnPromptRoute) return;
+    let active = true;
+    Promise.resolve().then(() => {
+      if (active) setPromptsMenuOpen(true);
+    });
+    return () => {
+      active = false;
+    };
+  }, [isOnPromptRoute]);
+
+  React.useEffect(() => {
+    let active = true;
+    Promise.resolve().then(() => {
+      if (active) setGuionYtTitle(loadGuionYtModuleTitle());
+    });
+    const handler = (e: Event) => {
+      const next = (e as CustomEvent<string>).detail;
+      if (next) setGuionYtTitle(next);
+    };
+    window.addEventListener(GUION_YT_MODULE_TITLE_EVENT, handler);
+    return () => {
+      active = false;
+      window.removeEventListener(GUION_YT_MODULE_TITLE_EVENT, handler);
+    };
+  }, []);
+
+  const primaryItems = React.useMemo(
+    () =>
+      PRIMARY_NAV_ITEMS.map((item) =>
+        item.href === '/guion-yt' ? { ...item, label: guionYtTitle } : item
+      ),
+    [guionYtTitle]
+  );
+
+  const collapsed = preferences.sidebarCollapsed;
+  const isDark = preferences.theme === 'dark';
+
   const isActive = (item: NavItem) => {
     if (item.href === '/') return pathname === '/';
-    return pathname === item.href || (item.matchPrefix ? pathname.startsWith(item.matchPrefix) : false);
+    if (item.href === '/traducir') {
+      return (
+        pathname.startsWith('/traducir') ||
+        pathname.startsWith('/proyectos') ||
+        pathname.startsWith('/biblioteca') ||
+        pathname.startsWith('/glosarios') ||
+        pathname.startsWith('/documentos')
+      );
+    }
+    if (item.href === '/configuracion') {
+      return pathname === '/configuracion' || pathname === '/actividad';
+    }
+    return (
+      pathname === item.href ||
+      (item.matchPrefix ? pathname.startsWith(item.matchPrefix) : false)
+    );
+  };
+
+  const renderDesktopNavLink = (item: NavItem, nested = false) => {
+    const Icon = item.icon;
+    const active = isActive(item);
+    return (
+      <AppLink
+        key={item.href}
+        href={item.href}
+        title={collapsed ? item.label : undefined}
+        className={cn(
+          'flex items-center gap-3 rounded-[6px] font-medium transition-colors whitespace-nowrap',
+          nested ? 'h-9 text-[13px]' : 'h-10 text-sm',
+          collapsed ? 'justify-center px-0' : nested ? 'pl-8 pr-3' : 'px-3',
+          active
+            ? 'bg-[var(--active-bg)] text-[var(--active-text)]'
+            : 'text-[var(--text-muted)] hover:text-[var(--text)] hover:bg-[var(--surface)]'
+        )}
+      >
+        <Icon className="w-4 h-4 shrink-0" />
+        {!collapsed && <span className="truncate">{item.label}</span>}
+      </AppLink>
+    );
   };
 
   return (
@@ -96,42 +198,53 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </button>
         </div>
 
-        <div className="p-2.5">
-          <AppLink
-            href="/documentos/subir"
-            title="Subir documento"
-            className={cn(
-              'flex items-center justify-center gap-2 h-10 rounded-[6px] bg-[var(--brand)] text-[var(--brand-text)] hover:opacity-90 text-sm font-medium transition-opacity whitespace-nowrap',
-              collapsed ? 'px-0' : 'px-3'
-            )}
-          >
-            <FilePlus2 className="w-4 h-4 shrink-0" />
-            {!collapsed && <span>Subir documento</span>}
-          </AppLink>
-        </div>
+        <nav aria-label="Navegación principal" className="flex-1 px-2.5 py-2.5 space-y-1 overflow-y-auto">
+          {primaryItems.map((item) => renderDesktopNavLink(item))}
 
-        <nav aria-label="Navegación principal" className="flex-1 px-2.5 py-1 space-y-1 overflow-y-auto">
-          {NAV_ITEMS.map((item) => {
-            const Icon = item.icon;
-            const active = isActive(item);
-            return (
-              <AppLink
-                key={item.href}
-                href={item.href}
-                title={collapsed ? item.label : undefined}
-                className={cn(
-                  'flex items-center gap-3 h-10 rounded-[6px] text-sm font-medium transition-colors whitespace-nowrap',
-                  collapsed ? 'justify-center px-0' : 'px-3',
-                  active
-                    ? 'bg-[var(--active-bg)] text-[var(--active-text)]'
+          {/* Collapsible Gestión de prompts group */}
+          <div className="space-y-1">
+            <button
+              type="button"
+              onClick={() => {
+                if (collapsed) {
+                  toggleSidebar();
+                  setPromptsMenuOpen(true);
+                } else {
+                  setPromptsMenuOpen((prev) => !prev);
+                }
+              }}
+              aria-expanded={!collapsed && promptsMenuOpen}
+              title={collapsed ? 'Gestión de prompts' : undefined}
+              className={cn(
+                'w-full flex items-center justify-between rounded-[6px] h-10 text-sm font-medium transition-colors cursor-pointer whitespace-nowrap',
+                collapsed ? 'justify-center px-0' : 'px-3',
+                isOnPromptRoute && !promptsMenuOpen
+                  ? 'bg-[var(--active-bg)] text-[var(--active-text)]'
+                  : isOnPromptRoute
+                    ? 'text-[var(--text)] bg-[var(--surface)]/60'
                     : 'text-[var(--text-muted)] hover:text-[var(--text)] hover:bg-[var(--surface)]'
-                )}
-              >
-                <Icon className="w-4 h-4 shrink-0" />
-                {!collapsed && <span className="truncate">{item.label}</span>}
-              </AppLink>
-            );
-          })}
+              )}
+            >
+              <span className="flex items-center gap-3 min-w-0">
+                <BookText className="w-4 h-4 shrink-0" />
+                {!collapsed && <span className="truncate">Gestión de prompts</span>}
+              </span>
+              {!collapsed &&
+                (promptsMenuOpen ? (
+                  <ChevronDown className="w-3.5 h-3.5 shrink-0" />
+                ) : (
+                  <ChevronRight className="w-3.5 h-3.5 shrink-0" />
+                ))}
+            </button>
+
+            {!collapsed && promptsMenuOpen && (
+              <div className="space-y-0.5">
+                {PROMPT_SUB_ITEMS.map((sub) => renderDesktopNavLink(sub, true))}
+              </div>
+            )}
+          </div>
+
+          {renderDesktopNavLink(SETTINGS_NAV_ITEM)}
         </nav>
 
         <div className="p-2.5 border-t border-[var(--border)]">
@@ -176,13 +289,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             >
               {isDark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
             </button>
-            <AppLink
-              href="/documentos/subir"
-              className="inline-flex items-center gap-1.5 h-9 px-3 rounded-[6px] bg-[var(--brand)] text-[var(--brand-text)] text-xs font-medium whitespace-nowrap"
-            >
-              <FilePlus2 className="w-3.5 h-3.5" />
-              <span>Subir</span>
-            </AppLink>
           </div>
         </header>
 
@@ -208,7 +314,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 </button>
               </div>
               <nav className="flex-1 p-3 space-y-1 overflow-y-auto">
-                {NAV_ITEMS.map((item) => {
+                {primaryItems.map((item) => {
                   const Icon = item.icon;
                   const active = isActive(item);
                   return (
@@ -228,6 +334,74 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                     </AppLink>
                   );
                 })}
+
+                <div className="space-y-1">
+                  <button
+                    type="button"
+                    onClick={() => setPromptsMenuOpen((prev) => !prev)}
+                    aria-expanded={promptsMenuOpen}
+                    className={cn(
+                      'w-full flex items-center justify-between h-11 px-3 rounded-[6px] text-sm font-medium transition-colors cursor-pointer',
+                      isOnPromptRoute && !promptsMenuOpen
+                        ? 'bg-[var(--active-bg)] text-[var(--active-text)]'
+                        : 'text-[var(--text-muted)] hover:text-[var(--text)] hover:bg-[var(--surface-secondary)]'
+                    )}
+                  >
+                    <span className="flex items-center gap-3">
+                      <BookText className="w-4 h-4 shrink-0" />
+                      <span>Gestión de prompts</span>
+                    </span>
+                    {promptsMenuOpen ? (
+                      <ChevronDown className="w-4 h-4 shrink-0" />
+                    ) : (
+                      <ChevronRight className="w-4 h-4 shrink-0" />
+                    )}
+                  </button>
+                  {promptsMenuOpen && (
+                    <div className="space-y-0.5">
+                      {PROMPT_SUB_ITEMS.map((sub) => {
+                        const SubIcon = sub.icon;
+                        const active = isActive(sub);
+                        return (
+                          <AppLink
+                            key={sub.href}
+                            href={sub.href}
+                            onClick={() => setMobileOpen(false)}
+                            className={cn(
+                              'flex items-center gap-3 h-10 pl-8 pr-3 rounded-[6px] text-[13px] font-medium transition-colors',
+                              active
+                                ? 'bg-[var(--active-bg)] text-[var(--active-text)]'
+                                : 'text-[var(--text-muted)] hover:text-[var(--text)] hover:bg-[var(--surface-secondary)]'
+                            )}
+                          >
+                            <SubIcon className="w-4 h-4 shrink-0" />
+                            <span>{sub.label}</span>
+                          </AppLink>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                {(() => {
+                  const Icon = SETTINGS_NAV_ITEM.icon;
+                  const active = isActive(SETTINGS_NAV_ITEM);
+                  return (
+                    <AppLink
+                      href={SETTINGS_NAV_ITEM.href}
+                      onClick={() => setMobileOpen(false)}
+                      className={cn(
+                        'flex items-center gap-3 h-11 px-3 rounded-[6px] text-sm font-medium transition-colors',
+                        active
+                          ? 'bg-[var(--active-bg)] text-[var(--active-text)]'
+                          : 'text-[var(--text-muted)] hover:text-[var(--text)] hover:bg-[var(--surface-secondary)]'
+                      )}
+                    >
+                      <Icon className="w-4 h-4 shrink-0" />
+                      <span>{SETTINGS_NAV_ITEM.label}</span>
+                    </AppLink>
+                  );
+                })()}
               </nav>
             </aside>
           </div>

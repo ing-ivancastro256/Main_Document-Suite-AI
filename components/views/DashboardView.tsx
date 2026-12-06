@@ -8,7 +8,6 @@ import {
   FileText,
   FolderKanban,
   ArrowRight,
-  Wrench,
 } from 'lucide-react';
 import { PageHeader } from '@/components/layout/PageHeader';
 import { useApp } from '@/components/providers/AppProviders';
@@ -105,20 +104,12 @@ export function DashboardView() {
         title="Inicio"
         subtitle="Traduce de forma segura, eficiente y precisa."
         actions={
-          <>
-            <AppLink href="/utilidades">
-              <Button variant="secondary">
-                <Wrench className="w-4 h-4" />
-                <span>Utilidades PDF</span>
-              </Button>
-            </AppLink>
-            <AppLink href="/documentos/subir">
-              <Button variant="primary">
-                <FilePlus2 className="w-4 h-4" />
-                <span>Subir documento</span>
-              </Button>
-            </AppLink>
-          </>
+          <AppLink href="/documentos/subir">
+            <Button variant="primary">
+              <FilePlus2 className="w-4 h-4" />
+              <span>Subir documento</span>
+            </Button>
+          </AppLink>
         }
       />
 
@@ -198,7 +189,7 @@ export function DashboardView() {
               Documentos recientes
             </h2>
             <AppLink
-              href="/biblioteca"
+              href="/traducir?tab=biblioteca"
               className="inline-flex items-center gap-1 text-xs font-medium text-[var(--primary)] hover:underline"
             >
               <span>Ver biblioteca</span>
@@ -266,7 +257,7 @@ export function DashboardView() {
               Actividad reciente
             </h2>
             <AppLink
-              href="/actividad"
+              href="/configuracion?tab=actividad"
               className="inline-flex items-center gap-1 text-xs font-medium text-[var(--primary)] hover:underline"
             >
               <span>Ver todo</span>

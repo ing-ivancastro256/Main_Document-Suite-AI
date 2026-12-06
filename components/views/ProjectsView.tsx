@@ -77,7 +77,17 @@ function parseTagsInput(raw: string): string[] {
     .filter(Boolean);
 }
 
-export function ProjectsView() {
+export interface ProjectsViewProps {
+  embedded?: boolean;
+  defaultFormOpen?: boolean;
+  onOpenProjectDocs?: (projectId: string) => void;
+}
+
+export function ProjectsView({
+  embedded = false,
+  defaultFormOpen = false,
+  onOpenProjectDocs,
+}: ProjectsViewProps = {}) {
   const { notify, navigate } = useApp();
   const initialSnap = React.useMemo(() => getCachedSnapshot(), []);
   const hasCache = Boolean(
@@ -110,7 +120,7 @@ export function ProjectsView() {
   const categoryBoxRef = React.useRef<HTMLDivElement | null>(null);
 
   // Create / Edit project state
-  const [formOpen, setFormOpen] = React.useState(false);
+  const [formOpen, setFormOpen] = React.useState(defaultFormOpen);
   const [editingId, setEditingId] = React.useState<string | null>(null);
   const [name, setName] = React.useState('');
   const [description, setDescription] = React.useState('');
@@ -487,17 +497,34 @@ export function ProjectsView() {
 
   return (
     <div>
-      <PageHeader
-        title="Proyectos"
-        subtitle="Agrupa documentos y glosarios por libro, categoría, etiquetas o cliente."
-        breadcrumbs={[{ label: 'Inicio', href: '/' }, { label: 'Proyectos' }]}
-        actions={
-          <Button variant="primary" onClick={openCreate}>
+      {embedded ? (
+        <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+          <div>
+            <h2 className="text-base font-medium text-[var(--text)]">
+              Proyectos de traducción
+            </h2>
+            <p className="text-xs text-[var(--text-muted)] mt-0.5">
+              Agrupa documentos y glosarios por libro, categoría, etiquetas o cliente.
+            </p>
+          </div>
+          <Button variant="primary" size="sm" onClick={openCreate}>
             <Plus className="w-4 h-4" />
             <span>Nuevo proyecto</span>
           </Button>
-        }
-      />
+        </div>
+      ) : (
+        <PageHeader
+          title="Proyectos"
+          subtitle="Agrupa documentos y glosarios por libro, categoría, etiquetas o cliente."
+          breadcrumbs={[{ label: 'Inicio', href: '/' }, { label: 'Proyectos' }]}
+          actions={
+            <Button variant="primary" onClick={openCreate}>
+              <Plus className="w-4 h-4" />
+              <span>Nuevo proyecto</span>
+            </Button>
+          }
+        />
+      )}
 
       {formOpen && (
         <Card className="mb-6">
@@ -1107,12 +1134,22 @@ export function ProjectsView() {
                       {docCount} {docCount === 1 ? 'documento' : 'documentos'} · {glosCount}{' '}
                       {glosCount === 1 ? 'glosario' : 'glosarios'}
                     </span>
-                    <AppLink
-                      href={`/biblioteca?projectId=${encodeURIComponent(proj.id)}`}
-                      className="text-[var(--primary)] font-medium hover:underline"
-                    >
-                      Ver docs
-                    </AppLink>
+                    {onOpenProjectDocs ? (
+                      <button
+                        type="button"
+                        onClick={() => onOpenProjectDocs(proj.id)}
+                        className="text-[var(--primary)] font-medium hover:underline cursor-pointer"
+                      >
+                        Ver docs
+                      </button>
+                    ) : (
+                      <AppLink
+                        href={`/traducir?tab=biblioteca&projectId=${encodeURIComponent(proj.id)}`}
+                        className="text-[var(--primary)] font-medium hover:underline"
+                      >
+                        Ver docs
+                      </AppLink>
+                    )}
                   </div>
                   <p className="mt-1 text-[11px] text-[var(--text-muted)]">
                     Actualizado {formatDateShort(proj.updatedAt)}

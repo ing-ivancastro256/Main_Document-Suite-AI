@@ -653,6 +653,49 @@ export function computeWcagContrasts(
     .map(({ priority: _p, ...pair }) => pair);
 }
 
+export function computeWcagContrastsFromHexList(hexList: string[]): WcagContrastPair[] {
+  const uniqueHexes: string[] = [];
+  const seenHex = new Set<string>();
+  for (const raw of hexList) {
+    const norm = normalizeHex6(raw);
+    if (norm && !seenHex.has(norm)) {
+      seenHex.add(norm);
+      uniqueHexes.push(norm);
+    }
+  }
+  if (uniqueHexes.length === 0) return [];
+
+  const top = uniqueHexes.slice(0, 10);
+  const lightSeeds = top.filter((h) => getRelativeLuminance(h) >= 0.5);
+  const darkSeeds = top.filter((h) => getRelativeLuminance(h) < 0.5);
+  const bgPool = Array.from(new Set([...lightSeeds.slice(0, 3), '#FFFFFF', '#0F172A'])).slice(0, 4);
+  const fgPool = Array.from(new Set([...darkSeeds.slice(0, 4), ...top.slice(0, 5), '#FFFFFF', '#000000'])).slice(0, 8);
+
+  const pairs: WcagContrastPair[] = [];
+  const seenPair = new Set<string>();
+
+  for (const fg of fgPool) {
+    for (const bg of bgPool) {
+      if (fg === bg) continue;
+      const key = `${fg}|${bg}`;
+      if (seenPair.has(key)) continue;
+      seenPair.add(key);
+      const ratio = calculateContrastRatio(fg, bg);
+      pairs.push({
+        label: `${fg} sobre ${bg}`,
+        fgHex: fg,
+        bgHex: bg,
+        ratio,
+        passNormalAA: ratio >= 4.5,
+        passLargeAA: ratio >= 3,
+        mode: getRelativeLuminance(bg) < 0.25 ? 'oscuro' : 'claro',
+      });
+    }
+  }
+
+  return pairs.slice(0, 20);
+}
+
 // ---------- Median-Cut Quantization for Image Dominant Colors (§5.2) ----------
 
 interface RgbPixel {

@@ -1,22 +1,24 @@
 'use client';
 
 import * as React from 'react';
-import { AppLink } from '@/components/ui/AppLink';
 import {
-  AlertTriangle,
   BookOpen,
-  CheckCircle2,
+  Check,
   CheckSquare,
+  Copy,
   FileText,
-  GitCompare,
   Pause,
+  Pencil,
   Play,
   RotateCcw,
   Save,
   Sparkles,
   Square,
-  Wand2,
+  Trash2,
+  Upload,
+  X,
 } from 'lucide-react';
+import { TranslatedTextRenderer } from '@/components/views/document/TranslatedTextRenderer';
 import { useApp } from '@/components/providers/AppProviders';
 import { AlertBanner } from '@/components/ui/AlertBanner';
 import { Button } from '@/components/ui/Button';
@@ -29,19 +31,35 @@ import {
   TextInput,
 } from '@/components/ui/FormControls';
 import { StatusBadge, type StatusTone } from '@/components/ui/StatusBadge';
+import { getEnabledModels, getReadyTextProviders } from '@/lib/ai/provider-filters';
+import { readDocumentFile } from '@/lib/documents/file-reader';
+import { cleanStoredDocumentPages } from '@/lib/documents/page-cleaner';
 import { recordAppError } from '@/lib/errors/error-logger';
+import { resolvePromptForFunction } from '@/lib/prompts-library/function-bindings';
 import { getRepository } from '@/lib/repositories';
 import {
+  applyOriginalTermParens,
+  cleanPageArtifactsFromText,
   computeCostUsd,
   estimateTranslationCost,
   findInconsistentGlossaryTerms,
   findMatchingGlossaryTermsForText,
   getFullSectionText,
+  getSectionMetrics,
   groupParagraphsIntoBlocks,
+  mergeCrossPageParagraphPair,
+  removeSelectedTextFromParagraph,
+  replaceSelectedTextInParagraph,
+  shouldMergeCrossPageParagraphs,
   splitIntoParagraphs,
+  stripInlineMarkdown,
+  detectSelectionRemovalScope,
+  type SelectionRemovalScope,
 } from '@/lib/translation/text-utils';
 import type {
   AIProviderConfig,
+  DocumentAnalysis,
+  DocumentPage,
   DocumentRecord,
   DocumentSection,
   Glossary,
@@ -53,6 +71,7 @@ import type {
   TranslationVersion,
 } from '@/lib/types/domain';
 import {
+  cn,
   formatNumber,
   formatUsd,
   generateId,
@@ -72,14 +91,6 @@ const JOB_STATUS_META: Record<
   budget_stopped: { label: 'Detenido por tope', tone: 'warning' },
 };
 
-interface CorrectionState {
-  blockId: string;
-  paragraphIndex: number;
-  selectedFragment: string;
-  sourceParagraph: string;
-  draftTranslation: string;
-}
-
 type TranslationMode = 'chapters' | 'pages';
 
 function resolveModelLabel(
@@ -94,8 +105,71 @@ function resolveModelLabel(
   );
 }
 
+interface ParagraphPointer {
+  block: TranslationBlock;
+  paraIndexInBlock: number;
+  text: string;
+}
+
+interface SelectionCorrectionState {
+  openSeq: number;
+  sectionId: string;
+  paraIndex: number;
+  visibleOffset: number;
+  selectedText: string;
+  draftText: string;
+  initialIsWide: boolean;
+  top: number;
+  left: number;
+}
+
+function getSectionParagraphPointers(
+  secBlocks: TranslationBlock[]
+): ParagraphPointer[] {
+  const pointers: ParagraphPointer[] = [];
+  const sorted = secBlocks.slice().sort((a, b) => a.blockIndex - b.blockIndex);
+  for (const blk of sorted) {
+    for (let idx = 0; idx < blk.translatedParagraphs.length; idx += 1) {
+      const text = (blk.translatedParagraphs[idx] ?? '').trim();
+      if (!text) continue;
+      pointers.push({ block: blk, paraIndexInBlock: idx, text });
+    }
+  }
+  return pointers;
+}
+
+function getSectionTranslatedText(secBlocks: TranslationBlock[]): string {
+  return getSectionParagraphPointers(secBlocks)
+    .map((p) => p.text)
+    .join('\n\n');
+}
+
+function computeTextareaRows(text: string): number {
+  if (!text) return 8;
+  const lines = text.split('\n');
+  let visualLines = 0;
+  for (const line of lines) {
+    visualLines += Math.max(1, Math.ceil(line.length / 86));
+  }
+  return Math.min(24, Math.max(8, visualLines + 1));
+}
+
+function computeCorrectionRows(text: string): number {
+  const trimmed = text.trim();
+  if (!trimmed) return 2;
+  const lines = trimmed.split('\n');
+  if (lines.length === 1 && trimmed.length <= 45) return 2;
+  if (lines.length === 1 && trimmed.length <= 110) return 3;
+  let visualLines = 0;
+  for (const line of lines) {
+    visualLines += Math.max(1, Math.ceil(line.length / 54));
+  }
+  return Math.min(7, Math.max(4, visualLines + 1));
+}
+
 export function TranslateTab({
   document: docRecord,
+  analysis = null,
   sections,
   providers,
   glossaries,
@@ -105,6 +179,7 @@ export function TranslateTab({
   onGoToExport,
 }: {
   document: DocumentRecord;
+  analysis?: DocumentAnalysis | null;
   sections: DocumentSection[];
   providers: AIProviderConfig[];
   glossaries: Glossary[];
@@ -113,10 +188,10 @@ export function TranslateTab({
   onUpdated: () => Promise<void>;
   onGoToExport: () => void;
 }) {
-  const { preferences, notify } = useApp();
+  const { preferences, notify, navigate } = useApp();
 
   const textProviders = React.useMemo(
-    () => providers.filter((p) => p.kind === 'text' && p.enabled),
+    () => getReadyTextProviders(providers),
     [providers]
   );
 
@@ -126,28 +201,48 @@ export function TranslateTab({
       docRecord.targetLanguage ??
       preferences.defaultTargetLanguage
   );
-  const [selectedProviderId, setSelectedProviderId] = React.useState<ProviderId>(
-    () => activeJob?.providerId ?? textProviders[0]?.id ?? 'gemini'
+  const [selectedProviderId, setSelectedProviderId] = React.useState<ProviderId | ''>(
+    () => {
+      if (
+        activeJob?.providerId &&
+        textProviders.some((p) => p.id === activeJob.providerId)
+      ) {
+        return activeJob.providerId;
+      }
+      return textProviders[0]?.id ?? '';
+    }
   );
   const activeProvider = React.useMemo(
     () =>
       textProviders.find((p) => p.id === selectedProviderId) ??
       textProviders[0] ??
-      providers.find((p) => p.id === 'gemini'),
-    [textProviders, selectedProviderId, providers]
+      null,
+    [textProviders, selectedProviderId]
+  );
+
+  const availableModels = React.useMemo(
+    () => (activeProvider ? getEnabledModels(activeProvider) : []),
+    [activeProvider]
   );
 
   const [selectedModelId, setSelectedModelId] = React.useState<string>(
-    () => activeJob?.modelId ?? activeProvider?.defaultModelId ?? activeProvider?.models[0]?.id ?? ''
+    () =>
+      activeJob?.modelId ??
+      activeProvider?.defaultModelId ??
+      availableModels[0]?.id ??
+      ''
   );
 
   const effectiveModelId = React.useMemo(() => {
-    if (!activeProvider) return '';
-    if (activeProvider.models.some((m) => m.id === selectedModelId)) {
+    if (!activeProvider || availableModels.length === 0) return '';
+    if (availableModels.some((m) => m.id === selectedModelId)) {
       return selectedModelId;
     }
-    return activeProvider.defaultModelId || activeProvider.models[0]?.id || '';
-  }, [activeProvider, selectedModelId]);
+    const def = availableModels.find((m) => m.id === activeProvider.defaultModelId);
+    return def?.id ?? availableModels[0]?.id ?? '';
+  }, [activeProvider, availableModels, selectedModelId]);
+
+  const hasReadyAI = Boolean(activeProvider && effectiveModelId);
 
   const [selectedGlossaryId, setSelectedGlossaryId] = React.useState<string>(
     () => activeJob?.glossaryId ?? ''
@@ -179,10 +274,12 @@ export function TranslateTab({
   }, [selectedGlossaryId]);
 
   const [running, setRunning] = React.useState(false);
+  const [translatingSectionId, setTranslatingSectionId] = React.useState<string | null>(
+    null
+  );
   const stopRequestedRef = React.useRef(false);
   const [confirmRestartOpen, setConfirmRestartOpen] = React.useState(false);
 
-  // Translation mode: chapter-by-chapter (default) vs optional page-range mode
   const [translationMode, setTranslationMode] =
     React.useState<TranslationMode>('chapters');
   const [pageFrom, setPageFrom] = React.useState<number>(1);
@@ -190,10 +287,43 @@ export function TranslateTab({
     Math.max(1, docRecord.pageCount)
   );
 
-  // Manual correction popover state
-  const [correction, setCorrection] = React.useState<CorrectionState | null>(null);
-  const [retranslatingParagraph, setRetranslatingParagraph] = React.useState(false);
-  const [savingCorrection, setSavingCorrection] = React.useState(false);
+  // Inline "Ver" state, copy feedback, manual edit toggle & selection correction popup
+  const [expandedSectionIds, setExpandedSectionIds] = React.useState<Set<string>>(
+    () => new Set()
+  );
+  const [editingSectionIds, setEditingSectionIds] = React.useState<Set<string>>(
+    () => new Set()
+  );
+  const [copiedSectionId, setCopiedSectionId] = React.useState<string | null>(null);
+  const [draftsBySection, setDraftsBySection] = React.useState<Record<string, string>>(
+    {}
+  );
+  const [savingSectionId, setSavingSectionId] = React.useState<string | null>(null);
+  const [showOriginalTerms, setShowOriginalTerms] = React.useState<boolean>(false);
+  const [reextractingPdf, setReextractingPdf] = React.useState(false);
+  const reextractInputRef = React.useRef<HTMLInputElement>(null);
+  const [selectionPopup, setSelectionPopup] =
+    React.useState<SelectionCorrectionState | null>(null);
+  const [deleteSelectionConfirm, setDeleteSelectionConfirm] = React.useState<{
+    popup: SelectionCorrectionState;
+    scope: SelectionRemovalScope;
+  } | null>(null);
+  const [applyingCorrection, setApplyingCorrection] = React.useState(false);
+  const correctionTextareaRef = React.useRef<HTMLTextAreaElement>(null);
+  const popupOpenSeqRef = React.useRef(0);
+  const selectionOpenSeq = selectionPopup?.openSeq ?? 0;
+
+  React.useEffect(() => {
+    if (selectionOpenSeq <= 0) return undefined;
+    const id = window.setTimeout(() => {
+      const el = correctionTextareaRef.current;
+      if (!el) return;
+      el.focus();
+      const len = el.value.length;
+      el.setSelectionRange(len, len);
+    }, 10);
+    return () => window.clearTimeout(id);
+  }, [selectionOpenSeq]);
 
   const modelRate = React.useMemo(
     () => activeProvider?.models.find((m) => m.id === effectiveModelId),
@@ -210,6 +340,22 @@ export function TranslateTab({
     [docRecord.pages, sections, modelRate]
   );
 
+  const orderedSections = React.useMemo(
+    () => [...sections].sort((a, b) => a.order - b.order),
+    [sections]
+  );
+
+  const sectionMetricsMap = React.useMemo(() => {
+    const map = new Map<
+      string,
+      { pageSpan: number; wordCount: number; charCount: number }
+    >();
+    for (const sec of orderedSections) {
+      map.set(sec.id, getSectionMetrics(docRecord.pages, sec, orderedSections));
+    }
+    return map;
+  }, [docRecord.pages, orderedSections]);
+
   const saveVersionSnapshot = async (
     section: DocumentSection,
     sectionBlocks: TranslationBlock[],
@@ -225,6 +371,7 @@ export function TranslateTab({
       sectionVersions.reduce((max, v) => Math.max(max, v.versionNumber), 0) + 1;
 
     const paragraphs = sectionBlocks
+      .slice()
       .sort((a, b) => a.blockIndex - b.blockIndex)
       .flatMap((blk) =>
         blk.sourceParagraphs.map((src, idx) => ({
@@ -298,6 +445,10 @@ export function TranslateTab({
     let fallbackNotifiedInRun = Boolean(workingJob.fallbackTriggered);
 
     try {
+      const translationPromptRecord = await resolvePromptForFunction(
+        'doc-translation'
+      ).catch(() => undefined);
+
       for (let i = 0; i < workingBlocks.length; i += 1) {
         const blk = workingBlocks[i];
         if (blk.status === 'completed') continue;
@@ -313,7 +464,7 @@ export function TranslateTab({
           notify({
             tone: 'warning',
             title: 'Traducción pausada',
-            description: 'Puedes reanudar desde el siguiente bloque pendiente.',
+            description: 'Puedes reanudar desde el siguiente capítulo pendiente.',
           });
           setRunning(false);
           return;
@@ -336,11 +487,33 @@ export function TranslateTab({
           return;
         }
 
+        const sectionObj = sections.find((s) => s.id === blk.sectionId);
         const prevBlock = i > 0 ? workingBlocks[i - 1] : undefined;
-        const previousBlockTail =
+        let previousBlockTail =
           prevBlock && prevBlock.sectionId === blk.sectionId
             ? prevBlock.translatedParagraphs.join(' ').slice(-180)
             : undefined;
+        if (
+          !previousBlockTail &&
+          sectionObj &&
+          sectionObj.startPage > 1 &&
+          blk.blockIndex === 0
+        ) {
+          const firstParaPlain = stripInlineMarkdown(
+            blk.sourceParagraphs[0] ?? ''
+          ).trim();
+          if (/^[\p{Ll},;:)\]}»”]/u.test(firstParaPlain)) {
+            const cleanedAll = cleanStoredDocumentPages(docRecord.pages);
+            const prevDocPage = cleanedAll.find(
+              (p) => p.pageNumber === sectionObj.startPage - 1
+            );
+            if (prevDocPage?.text) {
+              previousBlockTail = cleanPageArtifactsFromText(prevDocPage.text)
+                .slice(-220)
+                .trim();
+            }
+          }
+        }
 
         const blockSourceText = blk.sourceParagraphs.join('\n\n');
         const matchingTerms = findMatchingGlossaryTermsForText(
@@ -356,9 +529,12 @@ export function TranslateTab({
             modelId: currentRunModelId,
             apiKey: activeProvider.apiKey,
             targetLanguage: workingJob.targetLanguage,
+            sectionTitle: sectionObj?.title,
+            sectionLevel: sectionObj?.level ?? 1,
             paragraphs: blk.sourceParagraphs,
             glossaryTerms: matchingTerms,
             previousBlockTail,
+            customPromptTemplate: translationPromptRecord?.content || undefined,
           }),
         });
 
@@ -375,7 +551,7 @@ export function TranslateTab({
         }>(res);
 
         if (!res.ok || !data.translatedParagraphs) {
-          const errorMsg = data.error || 'Error al traducir el bloque.';
+          const errorMsg = data.error || 'Error al traducir el capítulo.';
           const failedBlock: TranslationBlock = {
             ...blk,
             status: 'error',
@@ -467,20 +643,23 @@ export function TranslateTab({
         };
         await repo.saveTranslationJob(workingJob);
 
-        // Check if this section just completed all its blocks
+        // Check if this section just completed all its parts
         const secBlocks = workingBlocks.filter((b) => b.sectionId === blk.sectionId);
         const sectionDone = secBlocks.every((b) => b.status === 'completed');
-        if (sectionDone) {
-          const sectionObj = sections.find((s) => s.id === blk.sectionId);
-          if (sectionObj) {
-            await repo.updateSection({ ...sectionObj, isTranslated: true });
-            await saveVersionSnapshot(
-              sectionObj,
-              secBlocks,
-              workingJob,
-              'Traducción automática por bloques'
-            );
-          }
+        if (sectionDone && sectionObj) {
+          await repo.updateSection({ ...sectionObj, isTranslated: true });
+          await saveVersionSnapshot(
+            sectionObj,
+            secBlocks,
+            workingJob,
+            'Traducción automática por capítulo'
+          );
+          setDraftsBySection((prev) => {
+            if (!(sectionObj.id in prev)) return prev;
+            const next = { ...prev };
+            delete next[sectionObj.id];
+            return next;
+          });
         }
 
         await onUpdated();
@@ -506,7 +685,7 @@ export function TranslateTab({
         entityType: 'document',
         entityId: docRecord.id,
         title: `Traducción completada: ${docRecord.title}`,
-        detail: `${workingJob.completedBlocks} bloques al ${workingJob.targetLanguage}`,
+        detail: `${workingJob.completedBlocks} capítulos/piezas al ${workingJob.targetLanguage}`,
         costUsd: workingJob.actualCostUsd,
         createdAt: doneAt,
       });
@@ -515,7 +694,7 @@ export function TranslateTab({
       notify({
         tone: 'success',
         title: 'Traducción completada',
-        description: `Se tradujeron ${workingJob.completedBlocks} bloques (${formatUsd(workingJob.actualCostUsd)}).`,
+        description: `Costo acumulado: ${formatUsd(workingJob.actualCostUsd)}.`,
       });
     } catch (err) {
       const httpStatus = (err as { httpStatus?: number } | null)?.httpStatus;
@@ -572,83 +751,88 @@ export function TranslateTab({
       return;
     }
 
-    const rawText = getFullSectionText(docRecord.pages, sec);
+    const rawText = getFullSectionText(docRecord.pages, sec, orderedSections);
     const paragraphs = splitIntoParagraphs(rawText);
-    const grouped = groupParagraphsIntoBlocks(paragraphs, 3500);
+    const grouped = groupParagraphsIntoBlocks(paragraphs, 12000);
     if (grouped.length === 0) {
       notify({
         tone: 'warning',
-        title: `El capítulo "${sec.title}" no contiene párrafos traducibles.`,
+        title: `La pieza "${sec.title}" no contiene párrafos traducibles.`,
       });
       return;
     }
 
-    const repo = getRepository();
-    const now = new Date().toISOString();
-    const jobId = activeJob?.id ?? generateId();
+    setTranslatingSectionId(sec.id);
+    try {
+      const repo = getRepository();
+      const now = new Date().toISOString();
+      const jobId = activeJob?.id ?? generateId();
 
-    const preservedOtherBlocks = blocks
-      .filter((b) => b.sectionId !== sec.id)
-      .sort((a, b) => a.blockIndex - b.blockIndex);
+      const preservedOtherBlocks = blocks
+        .filter((b) => b.sectionId !== sec.id)
+        .sort((a, b) => a.blockIndex - b.blockIndex);
 
-    const chapterPendingBlocks: TranslationBlock[] = grouped.map((grp, idx) => ({
-      id: generateId(),
-      jobId,
-      documentId: docRecord.id,
-      sectionId: sec.id,
-      blockIndex: idx,
-      sourceParagraphs: grp,
-      translatedParagraphs: grp.map(() => ''),
-      status: 'pending',
-      tokensIn: 0,
-      tokensOut: 0,
-      costUsd: 0,
-      updatedAt: now,
-    }));
+      const chapterPendingBlocks: TranslationBlock[] = grouped.map((grp, idx) => ({
+        id: generateId(),
+        jobId,
+        documentId: docRecord.id,
+        sectionId: sec.id,
+        blockIndex: idx,
+        sourceParagraphs: grp,
+        translatedParagraphs: grp.map(() => ''),
+        status: 'pending',
+        tokensIn: 0,
+        tokensOut: 0,
+        costUsd: 0,
+        updatedAt: now,
+      }));
 
-    const combinedBlocks = [...preservedOtherBlocks, ...chapterPendingBlocks].map(
-      (b, idx) => ({ ...b, jobId, blockIndex: idx })
-    );
+      const combinedBlocks = [...preservedOtherBlocks, ...chapterPendingBlocks].map(
+        (b, idx) => ({ ...b, jobId, blockIndex: idx })
+      );
 
-    const completedCount = combinedBlocks.filter(
-      (b) => b.status === 'completed'
-    ).length;
+      const completedCount = combinedBlocks.filter(
+        (b) => b.status === 'completed'
+      ).length;
 
-    const jobRecord: TranslationJob = {
-      id: jobId,
-      documentId: docRecord.id,
-      targetLanguage,
-      providerId: activeProvider.id,
-      modelId: effectiveModelId,
-      requestedModelId: activeJob?.requestedModelId ?? effectiveModelId,
-      fallbackTriggered: activeJob?.fallbackTriggered,
-      fallbackReason: activeJob?.fallbackReason,
-      glossaryId: selectedGlossaryId || undefined,
-      maxCostUsd: Math.max(0, Number(maxCostUsd) || 0),
-      status: 'idle',
-      totalBlocks: combinedBlocks.length,
-      completedBlocks: completedCount,
-      totalTokensIn: activeJob?.totalTokensIn ?? 0,
-      totalTokensOut: activeJob?.totalTokensOut ?? 0,
-      actualCostUsd: activeJob?.actualCostUsd ?? 0,
-      estimatedCostUsd: estimate.estimatedCostUsd,
-      startedAt: activeJob?.startedAt ?? now,
-      updatedAt: now,
-    };
+      const jobRecord: TranslationJob = {
+        id: jobId,
+        documentId: docRecord.id,
+        targetLanguage,
+        providerId: activeProvider.id,
+        modelId: effectiveModelId,
+        requestedModelId: activeJob?.requestedModelId ?? effectiveModelId,
+        fallbackTriggered: activeJob?.fallbackTriggered,
+        fallbackReason: activeJob?.fallbackReason,
+        glossaryId: selectedGlossaryId || undefined,
+        maxCostUsd: Math.max(0, Number(maxCostUsd) || 0),
+        status: 'idle',
+        totalBlocks: combinedBlocks.length,
+        completedBlocks: completedCount,
+        totalTokensIn: activeJob?.totalTokensIn ?? 0,
+        totalTokensOut: activeJob?.totalTokensOut ?? 0,
+        actualCostUsd: activeJob?.actualCostUsd ?? 0,
+        estimatedCostUsd: estimate.estimatedCostUsd,
+        startedAt: activeJob?.startedAt ?? now,
+        updatedAt: now,
+      };
 
-    if (!sec.selectedForTranslation || sec.isTranslated) {
-      await repo.updateSection({
-        ...sec,
-        selectedForTranslation: true,
-        isTranslated: false,
-      });
+      if (!sec.selectedForTranslation || sec.isTranslated) {
+        await repo.updateSection({
+          ...sec,
+          selectedForTranslation: true,
+          isTranslated: false,
+        });
+      }
+
+      await repo.deleteTranslationDataByDocument(docRecord.id);
+      await repo.saveTranslationJob(jobRecord);
+      await repo.saveTranslationBlocks(combinedBlocks);
+      await onUpdated();
+      await executeJobBlocks(jobRecord, combinedBlocks);
+    } finally {
+      setTranslatingSectionId(null);
     }
-
-    await repo.deleteTranslationDataByDocument(docRecord.id);
-    await repo.saveTranslationJob(jobRecord);
-    await repo.saveTranslationBlocks(combinedBlocks);
-    await onUpdated();
-    await executeJobBlocks(jobRecord, combinedBlocks);
   };
 
   const handleStartByPages = async () => {
@@ -659,7 +843,7 @@ export function TranslateTab({
 
     const startP = Math.max(1, Math.min(docRecord.pageCount, pageFrom));
     const endP = Math.max(startP, Math.min(docRecord.pageCount, pageTo));
-    const targetPages = docRecord.pages.filter(
+    const targetPages = cleanStoredDocumentPages(docRecord.pages).filter(
       (p) => p.pageNumber >= startP && p.pageNumber <= endP
     );
 
@@ -689,10 +873,17 @@ export function TranslateTab({
     }
 
     await repo.deleteTranslationDataByDocument(docRecord.id);
+    setDraftsBySection({});
 
     const jobId = generateId();
     const pendingBlocks: TranslationBlock[] = [];
     let globalIndex = 0;
+
+    const preparedPages: Array<{
+      page: DocumentPage;
+      matchingSection: DocumentSection;
+      paragraphs: string[];
+    }> = [];
 
     for (const page of targetPages) {
       const matchingSection =
@@ -701,14 +892,36 @@ export function TranslateTab({
             page.pageNumber >= s.startPage && page.pageNumber <= s.endPage
         ) ?? workingSections[0];
       if (!matchingSection) continue;
-      const paragraphs = splitIntoParagraphs(page.text);
-      const grouped = groupParagraphsIntoBlocks(paragraphs, 3500);
+      const cleanedPageText = cleanPageArtifactsFromText(page.text);
+      const paragraphs = splitIntoParagraphs(cleanedPageText);
+      if (paragraphs.length === 0) continue;
+
+      if (preparedPages.length > 0) {
+        const prevEntry = preparedPages[preparedPages.length - 1];
+        const prevLast = prevEntry.paragraphs[prevEntry.paragraphs.length - 1];
+        if (
+          prevEntry.page.pageNumber + 1 === page.pageNumber &&
+          shouldMergeCrossPageParagraphs(prevLast, paragraphs[0])
+        ) {
+          prevEntry.paragraphs[prevEntry.paragraphs.length - 1] =
+            mergeCrossPageParagraphPair(prevLast, paragraphs[0]);
+          paragraphs.shift();
+        }
+      }
+
+      if (paragraphs.length > 0) {
+        preparedPages.push({ page, matchingSection, paragraphs });
+      }
+    }
+
+    for (const entry of preparedPages) {
+      const grouped = groupParagraphsIntoBlocks(entry.paragraphs, 12000);
       for (const grp of grouped) {
         pendingBlocks.push({
           id: generateId(),
           jobId,
           documentId: docRecord.id,
-          sectionId: matchingSection.id,
+          sectionId: entry.matchingSection.id,
           blockIndex: globalIndex,
           sourceParagraphs: grp,
           translatedParagraphs: grp.map(() => ''),
@@ -767,9 +980,7 @@ export function TranslateTab({
       return;
     }
 
-    const selectedSections = sections
-      .filter((s) => s.selectedForTranslation)
-      .sort((a, b) => a.order - b.order);
+    const selectedSections = orderedSections.filter((s) => s.selectedForTranslation);
     if (selectedSections.length === 0) {
       notify({
         tone: 'warning',
@@ -780,6 +991,7 @@ export function TranslateTab({
 
     const repo = getRepository();
     await repo.deleteTranslationDataByDocument(docRecord.id);
+    setDraftsBySection({});
 
     const jobId = generateId();
     const now = new Date().toISOString();
@@ -787,9 +999,9 @@ export function TranslateTab({
     let globalIndex = 0;
 
     for (const sec of selectedSections) {
-      const rawText = getFullSectionText(docRecord.pages, sec);
+      const rawText = getFullSectionText(docRecord.pages, sec, orderedSections);
       const paragraphs = splitIntoParagraphs(rawText);
-      const grouped = groupParagraphsIntoBlocks(paragraphs, 3500);
+      const grouped = groupParagraphsIntoBlocks(paragraphs, 12000);
       for (const grp of grouped) {
         pendingBlocks.push({
           id: generateId(),
@@ -854,131 +1066,561 @@ export function TranslateTab({
     stopRequestedRef.current = true;
     notify({
       tone: 'info',
-      title: 'Deteniendo al terminar el bloque actual...',
+      title: 'Deteniendo al terminar el capítulo actual...',
     });
   };
 
-  const openParagraphCorrection = (
-    block: TranslationBlock,
-    paragraphIndex: number,
-    selectedFragment?: string
-  ) => {
-    setCorrection({
-      blockId: block.id,
-      paragraphIndex,
-      selectedFragment: selectedFragment?.trim() || '',
-      sourceParagraph: block.sourceParagraphs[paragraphIndex] ?? '',
-      draftTranslation: block.translatedParagraphs[paragraphIndex] ?? '',
-    });
-  };
-
-  const handleSelectionCapture = (
-    block: TranslationBlock,
-    paragraphIndex: number
-  ) => {
-    if (typeof window === 'undefined') return;
-    const sel = window.getSelection()?.toString().trim() ?? '';
-    if (sel.length >= 2) {
-      openParagraphCorrection(block, paragraphIndex, sel);
-    }
-  };
-
-  const handleRetranslateParagraphWithAI = async () => {
-    if (!correction || !activeProvider || !effectiveModelId) return;
-    setRetranslatingParagraph(true);
-    try {
-      const matchingTerms = findMatchingGlossaryTermsForText(
-        correction.sourceParagraph,
-        glossaryTerms
-      );
-      const res = await fetch('/api/ai/translate', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          providerId: activeProvider.id,
-          modelId: effectiveModelId,
-          apiKey: activeProvider.apiKey,
-          targetLanguage,
-          paragraphs: [correction.sourceParagraph],
-          glossaryTerms: matchingTerms,
-        }),
-      });
-      const data = await parseJsonResponseSafely<{
-        error?: string;
-        translatedParagraphs?: string[];
-      }>(res);
-      if (!res.ok || !data.translatedParagraphs?.[0]) {
-        throw new Error(data.error || 'No se pudo re-traducir el párrafo.');
+  const toggleViewSection = (sectionId: string) => {
+    setExpandedSectionIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(sectionId)) {
+        next.delete(sectionId);
+      } else {
+        next.add(sectionId);
       }
-      setCorrection((prev) =>
-        prev
-          ? { ...prev, draftTranslation: data.translatedParagraphs![0] }
-          : null
-      );
-      notify({ tone: 'success', title: 'Nueva propuesta generada con IA' });
-    } catch (err) {
-      const entry = await recordAppError({
-        module: 'Traducción',
-        action: 'Re-traducir párrafo con IA',
-        error: err,
-        requestedModelId: effectiveModelId,
-      });
-      notify({
-        tone: 'error',
-        title: `Error al re-traducir (${entry.code})`,
-        description: err instanceof Error ? err.message : undefined,
-      });
-    } finally {
-      setRetranslatingParagraph(false);
-    }
+      return next;
+    });
+    setSelectionPopup((curr) => (curr?.sectionId === sectionId ? null : curr));
   };
 
-  const handleSaveCorrection = async () => {
-    if (!correction) return;
-    const targetBlock = blocks.find((b) => b.id === correction.blockId);
-    if (!targetBlock) return;
-    setSavingCorrection(true);
+  const toggleEditSection = (sectionId: string) => {
+    setSelectionPopup(null);
+    setEditingSectionIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(sectionId)) {
+        next.delete(sectionId);
+      } else {
+        next.add(sectionId);
+      }
+      return next;
+    });
+  };
+
+  const handleTextSelectionMouseUp = (sectionId: string) => {
+    if (deleteSelectionConfirm) return;
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) return;
+
+    const range = sel.getRangeAt(0);
+    const rawSelection = sel.toString();
+    const selectedText = rawSelection.trim();
+    if (!selectedText) return;
+
+    const resolveParaElement = (node: Node | null): HTMLElement | null => {
+      if (!node) return null;
+      const el =
+        node.nodeType === Node.TEXT_NODE
+          ? node.parentElement
+          : (node as HTMLElement);
+      return el?.closest<HTMLElement>('[data-para-index]') ?? null;
+    };
+
+    const startPara = resolveParaElement(range.startContainer);
+    let endPara = resolveParaElement(range.endContainer);
+
+    if (
+      startPara &&
+      (!endPara || (endPara !== startPara && range.endOffset === 0))
+    ) {
+      if (
+        (endPara && endPara !== startPara && range.endOffset === 0) ||
+        (!endPara &&
+          range.endContainer.nodeType === Node.ELEMENT_NODE &&
+          (range.endContainer as HTMLElement).contains(startPara))
+      ) {
+        endPara = startPara;
+      }
+    }
+
+    if (!startPara || startPara !== endPara) return;
+
+    const paraSectionId = startPara.getAttribute('data-section-id');
+    if (paraSectionId && paraSectionId !== sectionId) return;
+
+    const paraIdxAttr = startPara.getAttribute('data-para-index');
+    if (paraIdxAttr === null) return;
+    const paraIndex = Number(paraIdxAttr);
+    if (!Number.isInteger(paraIndex) || paraIndex < 0) return;
+
+    let visibleOffset = 0;
     try {
-      const repo = getRepository();
-      const updatedParagraphs = targetBlock.translatedParagraphs.map((p, idx) =>
-        idx === correction.paragraphIndex ? correction.draftTranslation : p
-      );
+      const preRange = document.createRange();
+      preRange.selectNodeContents(startPara);
+      preRange.setEnd(range.startContainer, range.startOffset);
+      const leadWhitespace = rawSelection.length - rawSelection.trimStart().length;
+      visibleOffset = Math.max(0, preRange.toString().length + leadWhitespace);
+    } catch {
+      visibleOffset = 0;
+    }
+
+    const rect = range.getBoundingClientRect();
+    const isLongSelection = selectedText.length > 100 || selectedText.includes('\n');
+    const popupWidth = isLongSelection ? 460 : 340;
+    const popupHeight = isLongSelection ? 260 : 190;
+    const spaceBelow = window.innerHeight - rect.bottom - 12;
+    const top =
+      spaceBelow >= popupHeight || rect.top < popupHeight + 16
+        ? Math.min(
+            window.innerHeight - popupHeight - 12,
+            Math.max(12, rect.bottom + 8)
+          )
+        : Math.max(12, rect.top - popupHeight - 8);
+    const left = Math.min(
+      window.innerWidth - popupWidth - 12,
+      Math.max(12, rect.left)
+    );
+
+    popupOpenSeqRef.current += 1;
+    setSelectionPopup({
+      openSeq: popupOpenSeqRef.current,
+      sectionId,
+      paraIndex,
+      visibleOffset,
+      selectedText,
+      draftText: selectedText,
+      initialIsWide: isLongSelection,
+      top,
+      left,
+    });
+  };
+
+  const handleApplySelectionCorrection = async () => {
+    if (!selectionPopup || applyingCorrection) return;
+    const cleanReplacement = selectionPopup.draftText.trim();
+    if (!cleanReplacement) {
+      notify({
+        tone: 'warning',
+        title: 'No puedes dejar la selección vacía.',
+        description: 'Escribe el texto corregido o pulsa Cancelar.',
+      });
+      correctionTextareaRef.current?.focus();
+      return;
+    }
+
+    const secBlocks = blocks
+      .filter((b) => b.sectionId === selectionPopup.sectionId)
+      .sort((a, b) => a.blockIndex - b.blockIndex);
+    const pointers = getSectionParagraphPointers(secBlocks);
+    const target = pointers[selectionPopup.paraIndex];
+    if (!target) {
+      notify({
+        tone: 'warning',
+        title: 'No se encontró el párrafo a corregir.',
+        description: 'Usa "Editar texto" para modificarlo manualmente.',
+      });
+      return;
+    }
+
+    const originalParagraph =
+      target.block.translatedParagraphs[target.paraIndexInBlock] ?? '';
+    const updatedParagraph = replaceSelectedTextInParagraph(
+      originalParagraph,
+      selectionPopup.selectedText,
+      cleanReplacement,
+      {
+        showOriginalTerms,
+        preferredVisibleOffset: selectionPopup.visibleOffset,
+      }
+    );
+
+    if (updatedParagraph === null) {
+      notify({
+        tone: 'warning',
+        title: 'No se pudo localizar la selección exacta en el párrafo.',
+        description: 'Puedes usar "Editar texto" para modificarlo manualmente.',
+      });
+      return;
+    }
+
+    setApplyingCorrection(true);
+    try {
+      const nextParagraphs = [...target.block.translatedParagraphs];
+      nextParagraphs[target.paraIndexInBlock] = updatedParagraph;
+
       const matchingTerms = findMatchingGlossaryTermsForText(
-        targetBlock.sourceParagraphs.join('\n\n'),
+        target.block.sourceParagraphs.join('\n\n'),
         glossaryTerms
       );
       const inconsistentTerms = findInconsistentGlossaryTerms(
-        targetBlock.sourceParagraphs,
-        updatedParagraphs,
+        target.block.sourceParagraphs,
+        nextParagraphs,
         matchingTerms
       );
-      const updatedBlock: TranslationBlock = {
-        ...targetBlock,
-        translatedParagraphs: updatedParagraphs,
+
+      await getRepository().saveTranslationBlock({
+        ...target.block,
+        translatedParagraphs: nextParagraphs,
         inconsistentTerms:
           inconsistentTerms.length > 0 ? inconsistentTerms : undefined,
         updatedAt: new Date().toISOString(),
-      };
-      await repo.saveTranslationBlock(updatedBlock);
-      setCorrection(null);
+      });
+
+      setDraftsBySection((prev) => {
+        if (!(selectionPopup.sectionId in prev)) return prev;
+        const next = { ...prev };
+        delete next[selectionPopup.sectionId];
+        return next;
+      });
+      window.getSelection()?.removeAllRanges();
+      setSelectionPopup(null);
       await onUpdated();
-      notify({ tone: 'success', title: 'Corrección guardada' });
+      notify({ tone: 'success', title: 'Corrección aplicada' });
+    } catch (err) {
+      notify({
+        tone: 'error',
+        title: 'No se pudo guardar la corrección',
+        description:
+          err instanceof Error ? err.message : 'Error al escribir en la base local.',
+      });
     } finally {
-      setSavingCorrection(false);
+      setApplyingCorrection(false);
     }
   };
 
-  const handleSaveSectionVersionManual = async (section: DocumentSection) => {
-    if (!activeJob) return;
-    const secBlocks = blocks.filter(
-      (b) => b.sectionId === section.id && b.status === 'completed'
+  const handleRequestDeleteSelection = () => {
+    if (!selectionPopup || applyingCorrection) return;
+    const secBlocks = blocks
+      .filter((b) => b.sectionId === selectionPopup.sectionId)
+      .sort((a, b) => a.blockIndex - b.blockIndex);
+    const pointers = getSectionParagraphPointers(secBlocks);
+    const target = pointers[selectionPopup.paraIndex];
+    if (!target) {
+      notify({
+        tone: 'warning',
+        title: 'No se encontró el párrafo a eliminar.',
+        description: 'Usa "Editar texto" para modificarlo manualmente.',
+      });
+      return;
+    }
+
+    const originalParagraph =
+      target.block.translatedParagraphs[target.paraIndexInBlock] ?? '';
+    const scope = detectSelectionRemovalScope(
+      originalParagraph,
+      selectionPopup.selectedText,
+      {
+        showOriginalTerms,
+        preferredVisibleOffset: selectionPopup.visibleOffset,
+      }
     );
-    if (secBlocks.length === 0) return;
-    await saveVersionSnapshot(section, secBlocks, activeJob, 'Guardado manual');
-    notify({
-      tone: 'success',
-      title: `Versión guardada para "${section.title}"`,
+
+    if (!scope) {
+      notify({
+        tone: 'warning',
+        title: 'No se pudo localizar la selección exacta en el párrafo.',
+        description: 'Puedes usar "Editar texto" para eliminarla manualmente.',
+      });
+      return;
+    }
+
+    setDeleteSelectionConfirm({ popup: selectionPopup, scope });
+  };
+
+  const handleConfirmDeleteSelection = async () => {
+    if (!deleteSelectionConfirm || applyingCorrection) return;
+    const { popup } = deleteSelectionConfirm;
+
+    const secBlocks = blocks
+      .filter((b) => b.sectionId === popup.sectionId)
+      .sort((a, b) => a.blockIndex - b.blockIndex);
+    const pointers = getSectionParagraphPointers(secBlocks);
+    const target = pointers[popup.paraIndex];
+    if (!target) {
+      setDeleteSelectionConfirm(null);
+      notify({
+        tone: 'warning',
+        title: 'No se encontró el párrafo a eliminar.',
+        description: 'Usa "Editar texto" para modificarlo manualmente.',
+      });
+      return;
+    }
+
+    const originalParagraph =
+      target.block.translatedParagraphs[target.paraIndexInBlock] ?? '';
+    const removal = removeSelectedTextFromParagraph(
+      originalParagraph,
+      popup.selectedText,
+      {
+        showOriginalTerms,
+        preferredVisibleOffset: popup.visibleOffset,
+      }
+    );
+
+    if (!removal) {
+      setDeleteSelectionConfirm(null);
+      notify({
+        tone: 'warning',
+        title: 'No se pudo localizar la selección exacta en el párrafo.',
+        description: 'Puedes usar "Editar texto" para eliminarla manualmente.',
+      });
+      return;
+    }
+
+    setApplyingCorrection(true);
+    try {
+      let nextTranslated: string[];
+      let nextSource: string[];
+
+      if (removal.removeEntireParagraph) {
+        nextTranslated = target.block.translatedParagraphs.filter(
+          (_, idx) => idx !== target.paraIndexInBlock
+        );
+        nextSource =
+          nextTranslated.length === 0
+            ? []
+            : target.block.sourceParagraphs.length > target.paraIndexInBlock
+            ? target.block.sourceParagraphs.filter(
+                (_, idx) => idx !== target.paraIndexInBlock
+              )
+            : [...target.block.sourceParagraphs];
+      } else {
+        nextTranslated = [...target.block.translatedParagraphs];
+        nextTranslated[target.paraIndexInBlock] = removal.updatedParagraph;
+        nextSource = target.block.sourceParagraphs;
+      }
+
+      const matchingTerms = findMatchingGlossaryTermsForText(
+        nextSource.join('\n\n'),
+        glossaryTerms
+      );
+      const inconsistentTerms = findInconsistentGlossaryTerms(
+        nextSource,
+        nextTranslated,
+        matchingTerms
+      );
+
+      await getRepository().saveTranslationBlock({
+        ...target.block,
+        sourceParagraphs: nextSource,
+        translatedParagraphs: nextTranslated,
+        inconsistentTerms:
+          inconsistentTerms.length > 0 ? inconsistentTerms : undefined,
+        updatedAt: new Date().toISOString(),
+      });
+
+      setDraftsBySection((prev) => {
+        if (!(popup.sectionId in prev)) return prev;
+        const next = { ...prev };
+        delete next[popup.sectionId];
+        return next;
+      });
+      window.getSelection()?.removeAllRanges();
+      setDeleteSelectionConfirm(null);
+      setSelectionPopup(null);
+      await onUpdated();
+
+      const deletedTitle =
+        removal.scope === 'paragraph'
+          ? 'Párrafo eliminado'
+          : removal.scope === 'line'
+          ? 'Línea eliminada'
+          : 'Selección eliminada';
+      notify({ tone: 'success', title: deletedTitle });
+    } catch (err) {
+      notify({
+        tone: 'error',
+        title: 'No se pudo eliminar la selección',
+        description:
+          err instanceof Error ? err.message : 'Error al escribir en la base local.',
+      });
+    } finally {
+      setApplyingCorrection(false);
+    }
+  };
+
+  const handleCopySection = async (sectionId: string, text: string) => {
+    const outputText = applyOriginalTermParens(text, showOriginalTerms).trim();
+    if (!outputText) return;
+    try {
+      await navigator.clipboard.writeText(outputText);
+      setCopiedSectionId(sectionId);
+      setTimeout(() => {
+        setCopiedSectionId((curr) => (curr === sectionId ? null : curr));
+      }, 2000);
+      notify({ tone: 'success', title: 'Traducción copiada al portapapeles' });
+    } catch {
+      notify({ tone: 'error', title: 'No se pudo copiar al portapapeles' });
+    }
+  };
+
+  const handleDeleteSectionTranslation = async (sec: DocumentSection) => {
+    if (running) return;
+    const repo = getRepository();
+    const now = new Date().toISOString();
+    const remainingBlocks = blocks
+      .filter((b) => b.sectionId !== sec.id)
+      .sort((a, b) => a.blockIndex - b.blockIndex)
+      .map((b, idx) => ({ ...b, blockIndex: idx }));
+
+    await repo.deleteTranslationDataByDocument(docRecord.id);
+
+    if (remainingBlocks.length > 0 && activeJob) {
+      const completedCount = remainingBlocks.filter(
+        (b) => b.status === 'completed'
+      ).length;
+      const nextStatus: TranslationJobStatus =
+        completedCount === remainingBlocks.length ? 'completed' : 'idle';
+      await repo.saveTranslationJob({
+        ...activeJob,
+        status: nextStatus,
+        totalBlocks: remainingBlocks.length,
+        completedBlocks: completedCount,
+        updatedAt: now,
+      });
+      await repo.saveTranslationBlocks(remainingBlocks);
+    } else {
+      await repo.saveDocument({
+        ...docRecord,
+        status: sections.length > 0 ? 'analyzed' : 'uploaded',
+        updatedAt: now,
+      });
+    }
+
+    await repo.updateSection({ ...sec, isTranslated: false });
+
+    setExpandedSectionIds((prev) => {
+      if (!prev.has(sec.id)) return prev;
+      const next = new Set(prev);
+      next.delete(sec.id);
+      return next;
     });
+    setEditingSectionIds((prev) => {
+      if (!prev.has(sec.id)) return prev;
+      const next = new Set(prev);
+      next.delete(sec.id);
+      return next;
+    });
+    setDraftsBySection((prev) => {
+      if (!(sec.id in prev)) return prev;
+      const next = { ...prev };
+      delete next[sec.id];
+      return next;
+    });
+    setSelectionPopup((curr) => (curr?.sectionId === sec.id ? null : curr));
+
+    await onUpdated();
+    notify({
+      tone: 'info',
+      title: 'Traducción eliminada',
+      description: `"${sec.title}" volvió a Pendiente sin alterar los capítulos.`,
+    });
+  };
+
+  const handleReextractPdfFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    setReextractingPdf(true);
+    try {
+      const parsed = await readDocumentFile(file);
+      const repo = getRepository();
+      await repo.saveDocument({
+        ...docRecord,
+        pages: parsed.pages,
+        pageCount: parsed.pageCount,
+        coverDataUrl: parsed.coverDataUrl ?? docRecord.coverDataUrl,
+        updatedAt: new Date().toISOString(),
+      });
+      await onUpdated();
+      notify({
+        tone: 'success',
+        title: 'Formato e imágenes actualizados',
+        description:
+          'Se reextrajeron negritas, cursivas y marcadores [Imagen N]. Pulsa Traducir o Retraducir para aplicarlos.',
+      });
+    } catch (err) {
+      notify({
+        tone: 'error',
+        title: 'No se pudo reextraer el PDF',
+        description: err instanceof Error ? err.message : undefined,
+      });
+    } finally {
+      setReextractingPdf(false);
+    }
+  };
+
+  const discardSectionDraft = (sectionId: string) => {
+    setDraftsBySection((prev) => {
+      const next = { ...prev };
+      delete next[sectionId];
+      return next;
+    });
+  };
+
+  const handleSaveSectionText = async (
+    sec: DocumentSection,
+    secBlocks: TranslationBlock[]
+  ) => {
+    const draft = draftsBySection[sec.id];
+    if (draft === undefined || secBlocks.length === 0) return;
+
+    setSavingSectionId(sec.id);
+    try {
+      const repo = getRepository();
+      const sorted = secBlocks.slice().sort((a, b) => a.blockIndex - b.blockIndex);
+      const editedParagraphs = splitIntoParagraphs(draft);
+      const now = new Date().toISOString();
+
+      if (sorted.length === 1) {
+        const blk = sorted[0];
+        const matchingTerms = findMatchingGlossaryTermsForText(
+          blk.sourceParagraphs.join('\n\n'),
+          glossaryTerms
+        );
+        const inconsistentTerms = findInconsistentGlossaryTerms(
+          blk.sourceParagraphs,
+          editedParagraphs,
+          matchingTerms
+        );
+        await repo.saveTranslationBlock({
+          ...blk,
+          translatedParagraphs: editedParagraphs,
+          inconsistentTerms:
+            inconsistentTerms.length > 0 ? inconsistentTerms : undefined,
+          updatedAt: now,
+        });
+      } else {
+        let cursor = 0;
+        for (let idx = 0; idx < sorted.length; idx += 1) {
+          const blk = sorted[idx];
+          const isLast = idx === sorted.length - 1;
+          const slice = isLast
+            ? editedParagraphs.slice(cursor)
+            : editedParagraphs.slice(cursor, cursor + blk.sourceParagraphs.length);
+          cursor += blk.sourceParagraphs.length;
+
+          const matchingTerms = findMatchingGlossaryTermsForText(
+            blk.sourceParagraphs.join('\n\n'),
+            glossaryTerms
+          );
+          const inconsistentTerms = findInconsistentGlossaryTerms(
+            blk.sourceParagraphs,
+            slice,
+            matchingTerms
+          );
+          await repo.saveTranslationBlock({
+            ...blk,
+            translatedParagraphs: slice,
+            inconsistentTerms:
+              inconsistentTerms.length > 0 ? inconsistentTerms : undefined,
+            updatedAt: now,
+          });
+        }
+      }
+
+      discardSectionDraft(sec.id);
+      setEditingSectionIds((prev) => {
+        if (!prev.has(sec.id)) return prev;
+        const next = new Set(prev);
+        next.delete(sec.id);
+        return next;
+      });
+      await onUpdated();
+      notify({ tone: 'success', title: 'Cambios guardados' });
+    } finally {
+      setSavingSectionId(null);
+    }
   };
 
   const completedBlocksCount = blocks.filter((b) => b.status === 'completed').length;
@@ -988,9 +1630,42 @@ export function TranslateTab({
     activeJob && activeJob.totalBlocks > 0
       ? Math.round((completedBlocksCount / activeJob.totalBlocks) * 100)
       : 0;
+  const pdfNeedsStyleRefresh = React.useMemo(() => {
+    if (docRecord.fileType !== 'pdf') return false;
+    const joined = docRecord.pages.map((p) => p.text).join('\n');
+    return !/\*\*[^*\n]+\*\*|\*[^*\n]+\*|\[Imagen\s+\d+/i.test(joined);
+  }, [docRecord.fileType, docRecord.pages]);
 
   return (
     <div className="space-y-6">
+      <input
+        ref={reextractInputRef}
+        type="file"
+        accept=".pdf,application/pdf"
+        className="hidden"
+        onChange={(e) => void handleReextractPdfFile(e)}
+      />
+      {pdfNeedsStyleRefresh && (
+        <AlertBanner
+          tone="info"
+          title="Este PDF se cargó antes de la detección de negritas, cursivas e imágenes"
+          action={
+            <Button
+              size="sm"
+              variant="secondary"
+              loading={reextractingPdf}
+              disabled={running}
+              onClick={() => reextractInputRef.current?.click()}
+            >
+              <Upload className="w-3.5 h-3.5" />
+              <span>Reextraer PDF</span>
+            </Button>
+          }
+        >
+          Selecciona el mismo archivo PDF para actualizar sus negritas, cursivas y marcadores{' '}
+          <code>[Imagen N]</code> sin perder tus capítulos ni secciones.
+        </AlertBanner>
+      )}
       {/* Configuration & Cost Estimator Card */}
       <Card>
         <CardHeader className="flex-wrap">
@@ -1035,6 +1710,25 @@ export function TranslateTab({
           </div>
         </CardHeader>
         <CardBody className="space-y-4">
+          {!hasReadyAI && (
+            <AlertBanner
+              tone="warning"
+              title="No hay proveedores ni modelos activos y verificados"
+              action={
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => navigate('/configuracion')}
+                >
+                  Ir a Configuración
+                </Button>
+              }
+            >
+              Para ejecutar traducciones con IA, ve a Configuración &gt; Proveedores de IA,
+              verifica la conexión con &laquo;Probar conexión&raquo; y activa al menos un proveedor
+              y un modelo.
+            </AlertBanner>
+          )}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             <div>
               <FieldLabel htmlFor="tr-lang">Idioma destino</FieldLabel>
@@ -1057,7 +1751,7 @@ export function TranslateTab({
                 id="tr-provider"
                 value={activeProvider?.id ?? ''}
                 onChange={(e) => setSelectedProviderId(e.target.value as ProviderId)}
-                disabled={running}
+                disabled={running || textProviders.length === 0}
               >
                 {textProviders.map((p) => (
                   <option key={p.id} value={p.id}>
@@ -1072,9 +1766,9 @@ export function TranslateTab({
                 id="tr-model"
                 value={effectiveModelId}
                 onChange={(e) => setSelectedModelId(e.target.value)}
-                disabled={running}
+                disabled={running || availableModels.length === 0}
               >
-                {(activeProvider?.models ?? []).map((m) => (
+                {availableModels.map((m) => (
                   <option key={m.id} value={m.id}>
                     {m.label}
                   </option>
@@ -1156,8 +1850,7 @@ export function TranslateTab({
                       <strong className="text-[var(--text)]">
                         {estimate.selectedSectionsCount}
                       </strong>{' '}
-                      · <strong className="text-[var(--text)]">{estimate.estimatedBlocks}</strong>{' '}
-                      bloques · ~
+                      · ~
                       {formatNumber(estimate.estimatedTokensIn + estimate.estimatedTokensOut)}{' '}
                       tokens
                     </>
@@ -1191,12 +1884,12 @@ export function TranslateTab({
                 {running ? (
                   <Button variant="danger" onClick={handleRequestPause}>
                     <Pause className="w-4 h-4" />
-                    <span>Pausar al terminar bloque</span>
+                    <span>Pausar al terminar</span>
                   </Button>
                 ) : (
                   <>
                     {activeJob && hasPendingBlocks && (
-                      <Button variant="primary" onClick={handleResume}>
+                      <Button variant="primary" onClick={handleResume} disabled={!hasReadyAI}>
                         <Play className="w-4 h-4" />
                         <span>
                           Reanudar ({completedBlocksCount}/{activeJob.totalBlocks})
@@ -1213,8 +1906,9 @@ export function TranslateTab({
                         }
                       }}
                       disabled={
-                        translationMode === 'chapters' &&
-                        estimate.selectedSectionsCount === 0
+                        !hasReadyAI ||
+                        (translationMode === 'chapters' &&
+                          estimate.selectedSectionsCount === 0)
                       }
                     >
                       {activeJob ? (
@@ -1252,7 +1946,7 @@ export function TranslateTab({
             <div className="space-y-2">
               <div className="flex items-center justify-between text-xs text-[var(--text-muted)] tabular-nums flex-wrap gap-2">
                 <span>
-                  Progreso: {completedBlocksCount} de {activeJob.totalBlocks} bloques ({progressPct}%) ·{' '}
+                  Progreso: {completedBlocksCount} de {activeJob.totalBlocks} ({progressPct}%) ·{' '}
                   Modelo usado:{' '}
                   <strong className="text-[var(--text)]">
                     {resolveModelLabel(providers, activeJob.providerId, activeJob.modelId)}
@@ -1296,7 +1990,7 @@ export function TranslateTab({
         </CardBody>
       </Card>
 
-      {/* Chapter-by-Chapter Selector Card (Default Mode) */}
+      {/* Chapter-by-Chapter Table / Grid (Default Mode) */}
       {translationMode === 'chapters' && (
         <Card>
           <CardHeader className="flex-wrap">
@@ -1305,7 +1999,7 @@ export function TranslateTab({
                 Capítulos del índice ({sections.length})
               </h3>
               <p className="text-xs text-[var(--text-muted)] mt-0.5">
-                Elige capítulos para traducir en lote o pulsa &ldquo;Traducir capítulo&rdquo; en
+                Elige capítulos para traducir en lote o pulsa &laquo;Traducir&raquo; en
                 uno individual sin perder los demás capítulos ya traducidos.
               </p>
             </div>
@@ -1344,10 +2038,9 @@ export function TranslateTab({
             {sections.length === 0 ? (
               <div className="p-6 text-center space-y-2">
                 <p className="text-sm text-[var(--text-muted)]">
-                  Aún no hay capítulos analizados para este documento. Ejecuta{' '}
-                  <strong>Analizar estructura</strong> en la pestaña{' '}
-                  <strong>1. Análisis</strong> o usa el modo opcional{' '}
-                  <strong>Por páginas</strong>.
+                  {analysis
+                    ? 'El índice está listo en 1. Análisis. Ve al final del Índice del libro y pulsa «Ir a Traducir por capítulos» para cargar los capítulos aquí.'
+                    : 'Aún no hay capítulos cargados para este documento. Ejecuta «Analizar estructura» en 1. Análisis y luego pulsa «Ir a Traducir por capítulos».'}
                 </p>
                 <Button
                   size="sm"
@@ -1358,274 +2051,397 @@ export function TranslateTab({
                 </Button>
               </div>
             ) : (
-              <div className="divide-y divide-[var(--border)]">
-                {sections
-                  .slice()
-                  .sort((a, b) => a.order - b.order)
-                  .map((sec) => {
-                    const secBlocks = blocks.filter((b) => b.sectionId === sec.id);
+              <div>
+                {/* Options Strip: Original Term Parentheses Toggle */}
+                <div className="flex items-center justify-between gap-3 px-4 py-2 border-b border-[var(--border)] bg-[var(--surface)] flex-wrap">
+                  <label className="inline-flex items-center gap-2 text-xs text-[var(--text)] cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={showOriginalTerms}
+                      onChange={(e) => setShowOriginalTerms(e.target.checked)}
+                      className="rounded border-[var(--border)] cursor-pointer"
+                    />
+                    <span>Mostrar paréntesis de significado (término en inglés)</span>
+                  </label>
+                </div>
+
+                {/* Table Header Row: PIEZA | ESTADO | Actions */}
+                <div className="hidden sm:grid sm:grid-cols-[minmax(0,1fr)_120px_auto] items-center gap-4 px-4 py-2.5 border-b border-[var(--border)] bg-[var(--surface-secondary)]/50 text-[11px] font-medium uppercase tracking-wider text-[var(--text-muted)]">
+                  <div className="pl-7">PIEZA</div>
+                  <div>ESTADO</div>
+                  <div className="text-right min-w-[216px]" aria-hidden="true" />
+                </div>
+
+                <div className="divide-y divide-[var(--border)]">
+                  {orderedSections.map((sec) => {
+                    const secBlocks = blocks
+                      .filter((b) => b.sectionId === sec.id)
+                      .sort((a, b) => a.blockIndex - b.blockIndex);
                     const secCompletedCount = secBlocks.filter(
                       (b) => b.status === 'completed'
                     ).length;
                     const secDone =
-                      (secBlocks.length > 0 &&
-                        secCompletedCount === secBlocks.length) ||
-                      sec.isTranslated;
+                      secBlocks.length > 0 && secCompletedCount === secBlocks.length;
+                    const secParagraphPointers = secDone
+                      ? getSectionParagraphPointers(secBlocks)
+                      : [];
+                    const secParagraphs = secParagraphPointers.map((p) => p.text);
+                    const translatedText = secParagraphs.join('\n\n');
+                    const isViewing = expandedSectionIds.has(sec.id);
+                    const isEditingRaw = editingSectionIds.has(sec.id);
+                    const isTranslatingThis = running && translatingSectionId === sec.id;
+                    const metrics = sectionMetricsMap.get(sec.id) ?? {
+                      pageSpan: Math.max(1, sec.endPage - sec.startPage + 1),
+                      wordCount: sec.wordCount || 0,
+                      charCount: 0,
+                    };
+
+                    const currentDraft = draftsBySection[sec.id] ?? translatedText;
+                    const isDirty =
+                      sec.id in draftsBySection &&
+                      draftsBySection[sec.id] !== translatedText;
+
                     return (
-                      <div
-                        key={sec.id}
-                        className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 hover:bg-[var(--surface-secondary)]/60 transition-colors"
-                      >
-                        <div className="flex items-start gap-3 min-w-0">
-                          <input
-                            type="checkbox"
-                            checked={sec.selectedForTranslation}
-                            disabled={running}
-                            onChange={() => void toggleChapterSelected(sec)}
-                            aria-label={`Seleccionar capítulo ${sec.title}`}
-                            className="mt-1 rounded border-[var(--border)] cursor-pointer"
-                          />
-                          <div className="min-w-0">
-                            <div className="flex items-center gap-2 flex-wrap">
-                              <span className="text-xs font-mono-code text-[var(--text-muted)] tabular-nums">
-                                #{sec.order}
-                              </span>
-                              <span className="text-sm font-medium text-[var(--text)] truncate">
-                                {sec.title}
-                              </span>
-                              {secDone ? (
-                                <StatusBadge tone="success" label="Traducido" />
-                              ) : secCompletedCount > 0 ? (
-                                <StatusBadge
-                                  tone="warning"
-                                  label={`${secCompletedCount}/${secBlocks.length} bloques`}
-                                />
-                              ) : (
-                                <StatusBadge tone="neutral" label="Pendiente" />
+                      <div key={sec.id} className="transition-colors">
+                        <div className="px-4 py-3 grid grid-cols-1 sm:grid-cols-[minmax(0,1fr)_120px_auto] items-center gap-3 sm:gap-4 hover:bg-[var(--surface-secondary)]/50">
+                          {/* PIEZA */}
+                          <div className="flex items-start gap-3 min-w-0">
+                            <input
+                              type="checkbox"
+                              checked={sec.selectedForTranslation}
+                              disabled={running}
+                              onChange={() => void toggleChapterSelected(sec)}
+                              aria-label={`Seleccionar capítulo ${sec.title}`}
+                              className="mt-1 rounded border-[var(--border)] cursor-pointer shrink-0"
+                            />
+                            <div
+                              className={cn(
+                                'min-w-0 flex-1',
+                                (sec.level ?? 1) === 2 && 'pl-3',
+                                (sec.level ?? 1) === 3 && 'pl-6',
+                                (sec.level ?? 1) === 4 && 'pl-9'
                               )}
+                            >
+                              <div className="flex items-center gap-2 min-w-0">
+                                <span
+                                  title={`Cabecera asignada en Análisis: H${sec.level ?? 1}`}
+                                  className={cn(
+                                    'inline-flex items-center px-1.5 py-0.5 text-[11px] font-mono-code font-semibold rounded-[4px] border shrink-0',
+                                    (sec.level ?? 1) === 1
+                                      ? 'border-[var(--primary)]/30 bg-[var(--active-bg)] text-[var(--active-text)]'
+                                      : 'border-[var(--border)] bg-[var(--surface-secondary)] text-[var(--text-muted)]'
+                                  )}
+                                >
+                                  H{sec.level ?? 1}
+                                </span>
+                                <p
+                                  className={cn(
+                                    'text-sm truncate text-[var(--text)]',
+                                    (sec.level ?? 1) === 1 ? 'font-semibold' : 'font-medium'
+                                  )}
+                                >
+                                  {sec.title}
+                                </p>
+                              </div>
+                              <p className="text-xs text-[var(--text-muted)] mt-0.5 tabular-nums">
+                                {sec.type} · {metrics.pageSpan}{' '}
+                                {metrics.pageSpan === 1 ? 'pág.' : 'págs.'} ·{' '}
+                                {formatNumber(metrics.wordCount)} palabras ·{' '}
+                                {formatNumber(metrics.charCount)} caracteres
+                              </p>
                             </div>
-                            <p className="text-xs text-[var(--text-muted)] mt-0.5 tabular-nums">
-                              ~{formatNumber(sec.wordCount)} palabras · Referencia págs.{' '}
-                              {sec.startPage}–{sec.endPage}
-                            </p>
+                          </div>
+
+                          {/* ESTADO */}
+                          <div className="pl-7 sm:pl-0">
+                            {secDone ? (
+                              <span className="text-xs font-medium text-[var(--success-text)]">
+                                Traducida
+                              </span>
+                            ) : secCompletedCount > 0 ? (
+                              <span className="text-xs font-medium text-[var(--warning-text)] tabular-nums">
+                                {secCompletedCount}/{secBlocks.length}
+                              </span>
+                            ) : (
+                              <span className="text-xs text-[var(--text-muted)]">
+                                Pendiente
+                              </span>
+                            )}
+                          </div>
+
+                          {/* ACTIONS */}
+                          <div className="flex items-center justify-end gap-2 shrink-0 min-w-[216px]">
+                            {secDone ? (
+                              <>
+                                <Button
+                                  size="sm"
+                                  variant="primary"
+                                  loading={isTranslatingThis}
+                                  disabled={running || !hasReadyAI}
+                                  onClick={() => void handleTranslateSingleChapter(sec)}
+                                >
+                                  <Sparkles className="w-3.5 h-3.5" />
+                                  <span>Retraducir</span>
+                                </Button>
+                                <Button
+                                  size="sm"
+                                  variant="secondary"
+                                  aria-expanded={isViewing}
+                                  onClick={() => toggleViewSection(sec.id)}
+                                  className={cn(
+                                    isViewing &&
+                                      'bg-[var(--active-bg)] text-[var(--active-text)] border-[var(--primary)]'
+                                  )}
+                                >
+                                  <span>Ver</span>
+                                </Button>
+                                <Button
+                                  size="sm"
+                                  variant="secondary"
+                                  className="w-9 px-0"
+                                  onClick={() =>
+                                    void handleCopySection(sec.id, currentDraft)
+                                  }
+                                  aria-label={`Copiar traducción de ${sec.title}`}
+                                  title="Copiar traducción"
+                                >
+                                  {copiedSectionId === sec.id ? (
+                                    <Check className="w-3.5 h-3.5 text-[var(--success-text)]" />
+                                  ) : (
+                                    <Copy className="w-3.5 h-3.5" />
+                                  )}
+                                </Button>
+                                <Button
+                                  size="sm"
+                                  variant="ghost"
+                                  className="w-9 px-0 text-[var(--text-muted)] hover:text-[var(--danger)]"
+                                  disabled={running}
+                                  onClick={() =>
+                                    void handleDeleteSectionTranslation(sec)
+                                  }
+                                  aria-label={`Eliminar traducción de ${sec.title}`}
+                                  title="Eliminar traducción de este capítulo"
+                                >
+                                  <X className="w-4 h-4" />
+                                </Button>
+                              </>
+                            ) : (
+                              <Button
+                                size="sm"
+                                variant="primary"
+                                loading={isTranslatingThis}
+                                disabled={running || !hasReadyAI}
+                                onClick={() => void handleTranslateSingleChapter(sec)}
+                              >
+                                <Sparkles className="w-3.5 h-3.5" />
+                                <span>Traducir</span>
+                              </Button>
+                            )}
                           </div>
                         </div>
 
-                        <Button
-                          size="sm"
-                          variant={secDone ? 'secondary' : 'primary'}
-                          disabled={running}
-                          onClick={() => void handleTranslateSingleChapter(sec)}
-                          className="shrink-0"
-                        >
-                          <Sparkles className="w-3.5 h-3.5" />
-                          <span>
-                            {secDone ? 'Re-traducir capítulo' : 'Traducir capítulo'}
-                          </span>
-                        </Button>
+                        {/* Inline "Ver" formatted reader directly below the row */}
+                        {secDone && isViewing && (
+                          <div className="px-4 pb-4 pt-1">
+                            <div className="rounded-[6px] border border-[var(--border)] bg-[var(--surface)] shadow-xs">
+                              <div className="flex items-center justify-end px-4 py-1.5 border-b border-[var(--border)] bg-[var(--surface-secondary)]/40">
+                                <Button
+                                  size="sm"
+                                  variant="ghost"
+                                  className="h-7 px-2 text-[11px]"
+                                  onClick={() => toggleEditSection(sec.id)}
+                                >
+                                  <Pencil className="w-3 h-3" />
+                                  <span>{isEditingRaw ? 'Ver formateado' : 'Editar texto'}</span>
+                                </Button>
+                              </div>
+
+                              <div className="max-h-[540px] overflow-y-auto px-6 py-5">
+                                {isEditingRaw ? (
+                                  <>
+                                    <textarea
+                                      aria-label={`Traducción de ${sec.title}`}
+                                      rows={computeTextareaRows(currentDraft)}
+                                      value={currentDraft}
+                                      onChange={(e) =>
+                                        setDraftsBySection((prev) => ({
+                                          ...prev,
+                                          [sec.id]: e.target.value,
+                                        }))
+                                      }
+                                      className="w-full rounded-[6px] border border-[var(--border)] bg-[var(--surface)] px-4 py-3 text-[14px] leading-[1.68] font-sans text-[var(--text)] focus:outline-none focus:border-[var(--primary)] resize-y"
+                                    />
+                                    {isDirty && (
+                                      <div className="mt-2.5 flex items-center justify-end gap-2">
+                                        <Button
+                                          size="sm"
+                                          variant="ghost"
+                                          onClick={() => discardSectionDraft(sec.id)}
+                                        >
+                                          Descartar
+                                        </Button>
+                                        <Button
+                                          size="sm"
+                                          variant="primary"
+                                          loading={savingSectionId === sec.id}
+                                          onClick={() =>
+                                            void handleSaveSectionText(sec, secBlocks)
+                                          }
+                                        >
+                                          <Save className="w-3.5 h-3.5" />
+                                          <span>Guardar cambios</span>
+                                        </Button>
+                                      </div>
+                                    )}
+                                  </>
+                                ) : (
+                                  <TranslatedTextRenderer
+                                    paragraphs={secParagraphs.map((p) =>
+                                      applyOriginalTermParens(p, showOriginalTerms)
+                                    )}
+                                    sectionId={sec.id}
+                                    rootHeadingLevel={
+                                      !sec.splitGroupId ? (sec.level ?? 1) : undefined
+                                    }
+                                    onMouseUp={() => handleTextSelectionMouseUp(sec.id)}
+                                  />
+                                )}
+                              </div>
+                            </div>
+                          </div>
+                        )}
                       </div>
                     );
                   })}
+                </div>
               </div>
             )}
           </CardBody>
         </Card>
       )}
 
-      {/* Manual Correction Popover / Drawer Card */}
-      {correction && (
-        <Card className="border-[var(--primary)]">
-          <CardHeader>
-            <div>
-              <h3 className="text-sm font-medium text-[var(--text)]">
-                Corregir la selección
-              </h3>
-              {correction.selectedFragment && (
-                <p className="text-xs text-[var(--text-muted)] mt-0.5">
-                  Fragmento seleccionado: &ldquo;{correction.selectedFragment}&rdquo;
-                </p>
-              )}
-            </div>
-            <div className="flex items-center gap-2">
-              <Button
-                size="sm"
-                variant="secondary"
-                loading={retranslatingParagraph}
-                onClick={handleRetranslateParagraphWithAI}
-              >
-                <Wand2 className="w-3.5 h-3.5" />
-                <span>Re-traducir párrafo con IA</span>
-              </Button>
-              <Button
-                size="sm"
-                variant="ghost"
-                onClick={() => setCorrection(null)}
-              >
-                Cerrar
-              </Button>
-            </div>
-          </CardHeader>
-          <CardBody className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            <div>
-              <FieldLabel>Texto original</FieldLabel>
-              <div className="p-3 rounded-[6px] bg-[var(--surface-secondary)] border border-[var(--border)] text-sm text-[var(--text)] whitespace-pre-wrap leading-relaxed max-h-56 overflow-y-auto">
-                {correction.sourceParagraph}
-              </div>
-            </div>
-            <div>
-              <FieldLabel htmlFor="corr-draft">Traducción editable</FieldLabel>
-              <TextArea
-                id="corr-draft"
-                rows={6}
-                value={correction.draftTranslation}
-                onChange={(e) =>
-                  setCorrection((prev) =>
-                    prev ? { ...prev, draftTranslation: e.target.value } : null
-                  )
-                }
-              />
-              <div className="mt-3 flex justify-end">
-                <Button
-                  size="sm"
-                  variant="primary"
-                  loading={savingCorrection}
-                  onClick={handleSaveCorrection}
-                >
-                  <Save className="w-3.5 h-3.5" />
-                  <span>Guardar corrección</span>
-                </Button>
-              </div>
-            </div>
-          </CardBody>
-        </Card>
-      )}
-
-      {/* Bilingual Side-by-Side Viewer */}
-      {blocks.length > 0 && (
+      {/* Continuous Reader for optional Page-Range Mode */}
+      {translationMode === 'pages' && blocks.length > 0 && (
         <div className="space-y-4">
-          {sections
+          {orderedSections
             .filter((sec) => blocks.some((b) => b.sectionId === sec.id))
             .map((sec) => {
               const secBlocks = blocks
                 .filter((b) => b.sectionId === sec.id)
                 .sort((a, b) => a.blockIndex - b.blockIndex);
-              const secCompleted = secBlocks.every((b) => b.status === 'completed');
+              const secDone =
+                secBlocks.length > 0 &&
+                secBlocks.every((b) => b.status === 'completed');
+              const secParagraphs = getSectionParagraphPointers(secBlocks).map(
+                (p) => p.text
+              );
+              const translatedText = secParagraphs.join('\n\n');
+              const isEditingRaw = editingSectionIds.has(sec.id);
+              const currentDraft = draftsBySection[sec.id] ?? translatedText;
+              const isDirty =
+                sec.id in draftsBySection &&
+                draftsBySection[sec.id] !== translatedText;
 
               return (
                 <Card key={sec.id}>
                   <CardHeader className="flex-wrap">
                     <div className="flex items-center gap-2.5">
+                      <span className="inline-flex items-center px-1.5 py-0.5 text-[11px] font-mono-code font-semibold rounded-[4px] border border-[var(--border)] bg-[var(--surface-secondary)] text-[var(--text-muted)] shrink-0">
+                        H{sec.level ?? 1}
+                      </span>
                       <h3 className="text-base font-medium text-[var(--text)]">
                         {sec.title}
                       </h3>
-                      {secCompleted && (
-                        <StatusBadge tone="success" label="Sección completa" />
-                      )}
+                      <span
+                        className={cn(
+                          'text-xs font-medium',
+                          secDone
+                            ? 'text-[var(--success-text)]'
+                            : 'text-[var(--text-muted)]'
+                        )}
+                      >
+                        {secDone ? 'Traducida' : 'Pendiente'}
+                      </span>
                     </div>
-                    <div className="flex items-center gap-2">
-                      {secCompleted && (
-                        <>
-                          <Button
-                            size="sm"
-                            variant="secondary"
-                            onClick={() => handleSaveSectionVersionManual(sec)}
-                          >
-                            <Save className="w-3.5 h-3.5" />
-                            <span>Guardar versión</span>
-                          </Button>
-                          <AppLink
-                            href={`/versiones?documentId=${encodeURIComponent(docRecord.id)}&sectionId=${encodeURIComponent(sec.id)}`}
-                          >
-                            <Button size="sm" variant="ghost">
-                              <GitCompare className="w-3.5 h-3.5" />
-                              <span>Comparar versiones</span>
-                            </Button>
-                          </AppLink>
-                        </>
-                      )}
-                    </div>
-                  </CardHeader>
-                  <CardBody className="p-0 divide-y divide-[var(--border)]">
-                    {secBlocks.map((blk, bIdx) => (
-                      <div key={blk.id} className="p-4 space-y-3">
-                        <div className="flex items-center justify-between gap-2 flex-wrap text-xs text-[var(--text-muted)]">
-                          <span className="font-mono-code tabular-nums">
-                            Bloque {bIdx + 1} · {blk.sourceParagraphs.length}{' '}
-                            {blk.sourceParagraphs.length === 1 ? 'párrafo' : 'párrafos'}
-                          </span>
-                          <div className="flex items-center gap-2 flex-wrap">
-                            {blk.status === 'completed' && (
-                              <span className="inline-flex items-center gap-1 text-[var(--success-text)]">
-                                <CheckCircle2 className="w-3.5 h-3.5" />
-                                <span className="tabular-nums">{formatUsd(blk.costUsd)}</span>
-                              </span>
-                            )}
-                            {blk.warning && (
-                              <StatusBadge
-                                tone="warning"
-                                label="Respaldo párrafo por párrafo"
-                              />
-                            )}
-                            {blk.inconsistentTerms && blk.inconsistentTerms.length > 0 && (
-                              <span className="inline-flex items-center gap-1 text-[var(--warning-text)] bg-[var(--warning-bg)] px-2 py-0.5 rounded-[4px] font-medium">
-                                <AlertTriangle className="w-3.5 h-3.5" />
-                                <span>
-                                  Glosario pendiente:{' '}
-                                  {blk.inconsistentTerms
-                                    .map((t) => `${t.source} → ${t.expected}`)
-                                    .join(', ')}
-                                </span>
-                              </span>
-                            )}
-                          </div>
-                        </div>
-
-                        <div className="space-y-3">
-                          {blk.sourceParagraphs.map((srcPara, pIdx) => {
-                            const tgtPara = blk.translatedParagraphs[pIdx] ?? '';
-                            return (
-                              <div
-                                key={`${blk.id}-${pIdx}`}
-                                className="grid grid-cols-1 md:grid-cols-2 gap-4 p-3 rounded-[6px] bg-[var(--surface-secondary)] border border-[var(--border)]"
-                              >
-                                <div className="text-sm text-[var(--text-muted)] whitespace-pre-wrap leading-relaxed">
-                                  {srcPara}
-                                </div>
-                                <div className="flex flex-col justify-between gap-2">
-                                  <div
-                                    onMouseUp={() => {
-                                      if (blk.status === 'completed') {
-                                        handleSelectionCapture(blk, pIdx);
-                                      }
-                                    }}
-                                    className="text-sm text-[var(--text)] whitespace-pre-wrap leading-relaxed"
-                                  >
-                                    {tgtPara || (
-                                      <span className="italic text-[var(--text-muted)]">
-                                        {blk.status === 'pending'
-                                          ? 'Pendiente de traducir...'
-                                          : '(Vacío)'}
-                                      </span>
-                                    )}
-                                  </div>
-                                  {blk.status === 'completed' && (
-                                    <div className="flex justify-end">
-                                      <button
-                                        type="button"
-                                        onClick={() => openParagraphCorrection(blk, pIdx)}
-                                        className="text-xs font-medium text-[var(--primary)] hover:underline cursor-pointer"
-                                      >
-                                        Corregir la selección
-                                      </button>
-                                    </div>
-                                  )}
-                                </div>
-                              </div>
-                            );
-                          })}
-                        </div>
+                    {secDone && (
+                      <div className="flex items-center gap-2">
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          onClick={() => toggleEditSection(sec.id)}
+                        >
+                          <Pencil className="w-3.5 h-3.5" />
+                          <span>{isEditingRaw ? 'Ver formateado' : 'Editar texto'}</span>
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          className="w-9 px-0"
+                          onClick={() =>
+                            void handleCopySection(sec.id, currentDraft)
+                          }
+                          aria-label={`Copiar traducción de ${sec.title}`}
+                          title="Copiar traducción"
+                        >
+                          {copiedSectionId === sec.id ? (
+                            <Check className="w-3.5 h-3.5 text-[var(--success-text)]" />
+                          ) : (
+                            <Copy className="w-3.5 h-3.5" />
+                          )}
+                        </Button>
                       </div>
-                    ))}
+                    )}
+                  </CardHeader>
+                  <CardBody>
+                    {isEditingRaw || !secDone ? (
+                      <>
+                        <textarea
+                          aria-label={`Traducción de ${sec.title}`}
+                          rows={computeTextareaRows(currentDraft)}
+                          value={currentDraft}
+                          onChange={(e) =>
+                            setDraftsBySection((prev) => ({
+                              ...prev,
+                              [sec.id]: e.target.value,
+                            }))
+                          }
+                          placeholder="Pendiente de traducir..."
+                          className="w-full rounded-[6px] border border-[var(--border)] bg-[var(--surface)] px-5 py-4 text-[14px] leading-[1.68] font-sans text-[var(--text)] focus:outline-none focus:border-[var(--primary)] resize-y"
+                        />
+                        {isDirty && (
+                          <div className="mt-2 flex items-center justify-end gap-2">
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              onClick={() => discardSectionDraft(sec.id)}
+                            >
+                              Descartar
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="primary"
+                              loading={savingSectionId === sec.id}
+                              onClick={() =>
+                                void handleSaveSectionText(sec, secBlocks)
+                              }
+                            >
+                              <Save className="w-3.5 h-3.5" />
+                              <span>Guardar cambios</span>
+                            </Button>
+                          </div>
+                        )}
+                      </>
+                    ) : (
+                      <div className="rounded-[6px] border border-[var(--border)] bg-[var(--surface)] max-h-[540px] overflow-y-auto px-6 py-5">
+                        <TranslatedTextRenderer
+                          paragraphs={secParagraphs.map((p) =>
+                            applyOriginalTermParens(p, showOriginalTerms)
+                          )}
+                          sectionId={sec.id}
+                          onMouseUp={() => handleTextSelectionMouseUp(sec.id)}
+                        />
+                      </div>
+                    )}
                   </CardBody>
                 </Card>
               );
@@ -1633,14 +2449,147 @@ export function TranslateTab({
         </div>
       )}
 
+      {/* Floating "Corregir selección" card/popup */}
+      {selectionPopup && (
+        <div
+          key={selectionPopup.openSeq}
+          role="dialog"
+          aria-label="Corregir selección"
+          style={{ top: selectionPopup.top, left: selectionPopup.left }}
+          onMouseUp={(e) => e.stopPropagation()}
+          onMouseDown={(e) => e.stopPropagation()}
+          onClick={(e) => e.stopPropagation()}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') {
+              e.preventDefault();
+              setSelectionPopup(null);
+            }
+          }}
+          className={cn(
+            'fixed z-50 max-w-[calc(100vw-2rem)] rounded-[8px] border border-[var(--border)] bg-[var(--surface)] p-3.5 shadow-lg',
+            selectionPopup.initialIsWide ? 'w-[460px]' : 'w-[340px]'
+          )}
+        >
+          <div className="flex items-center justify-between gap-2 mb-2">
+            <span className="text-xs font-semibold text-[var(--text)]">
+              Corregir selección
+            </span>
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={handleRequestDeleteSelection}
+                disabled={applyingCorrection}
+                aria-label="Eliminar todo el texto seleccionado"
+                title="Eliminar toda la línea o párrafo seleccionado"
+                className="inline-flex items-center gap-1 rounded-[4px] px-2 py-0.5 text-[11px] font-medium text-[var(--danger)] hover:bg-[var(--danger)]/10 transition-colors cursor-pointer disabled:opacity-50"
+              >
+                <Trash2 className="w-3 h-3" />
+                <span>Eliminar todo</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setSelectionPopup(null)}
+                aria-label="Cerrar corrección"
+                className="p-0.5 rounded-[4px] text-[var(--text-muted)] hover:text-[var(--text)] hover:bg-[var(--surface-secondary)] cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+          <TextArea
+            ref={correctionTextareaRef}
+            autoFocus
+            rows={computeCorrectionRows(selectionPopup.draftText)}
+            value={selectionPopup.draftText}
+            onChange={(e) => {
+              const nextVal = e.target.value;
+              setSelectionPopup((curr) =>
+                curr ? { ...curr, draftText: nextVal } : null
+              );
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+                e.preventDefault();
+                void handleApplySelectionCorrection();
+              } else if (e.key === 'Escape') {
+                e.preventDefault();
+                setSelectionPopup(null);
+              }
+            }}
+            aria-label="Texto corregido"
+            className="text-[13.5px] leading-[1.55] font-sans resize-y min-h-[54px]"
+          />
+          {!selectionPopup.draftText.trim() && (
+            <p className="mt-1.5 text-[11px] font-medium text-[var(--danger)]">
+              El texto no puede quedar vacío. Escribe una corrección o pulsa Cancelar.
+            </p>
+          )}
+          <div className="mt-2.5 flex items-center justify-end gap-2">
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={applyingCorrection}
+              onClick={() => setSelectionPopup(null)}
+            >
+              Cancelar
+            </Button>
+            <Button
+              size="sm"
+              variant="primary"
+              loading={applyingCorrection}
+              disabled={applyingCorrection || !selectionPopup.draftText.trim()}
+              onClick={() => void handleApplySelectionCorrection()}
+            >
+              Corregir
+            </Button>
+          </div>
+        </div>
+      )}
+
       <ConfirmModal
         open={confirmRestartOpen}
         title="Iniciar nueva traducción"
-        description="Ya existen bloques traducidos para este documento. Iniciar una nueva traducción reemplazará los bloques actuales del trabajo activo (las versiones guardadas previamente se conservan)."
+        description="Ya existe una traducción activa para este documento. Iniciar una nueva traducción reemplazará las traducciones actuales del trabajo activo (las versiones guardadas previamente se conservan)."
         confirmLabel="Reiniciar y traducir"
         danger
         onConfirm={handleStartFresh}
         onCancel={() => setConfirmRestartOpen(false)}
+      />
+
+      <ConfirmModal
+        open={Boolean(deleteSelectionConfirm)}
+        title={
+          deleteSelectionConfirm?.scope === 'paragraph'
+            ? 'Eliminar párrafo'
+            : deleteSelectionConfirm?.scope === 'line'
+            ? 'Eliminar línea'
+            : 'Eliminar selección'
+        }
+        description={(() => {
+          if (!deleteSelectionConfirm) return '';
+          const rawPreview = deleteSelectionConfirm.popup.selectedText
+            .replace(/\s+/g, ' ')
+            .trim();
+          const preview =
+            rawPreview.length > 120
+              ? `${rawPreview.slice(0, 120)}...`
+              : rawPreview;
+          if (deleteSelectionConfirm.scope === 'paragraph') {
+            return `¿Estás seguro de que quieres eliminar este párrafo ("${preview}")? Las líneas y párrafos de abajo se correrán hacia arriba para no dejar huecos.`;
+          }
+          if (deleteSelectionConfirm.scope === 'line') {
+            return `¿Estás seguro de que quieres eliminar esta línea ("${preview}")? Las líneas de abajo se correrán hacia arriba para no dejar huecos.`;
+          }
+          return `¿Estás seguro de que quieres eliminar esta selección ("${preview}")? El texto siguiente se ajustará hacia arriba sin dejar espacios extra.`;
+        })()}
+        confirmLabel="Sí, eliminar"
+        cancelLabel="Cancelar"
+        danger
+        loading={applyingCorrection}
+        onConfirm={() => void handleConfirmDeleteSelection()}
+        onCancel={() => {
+          if (!applyingCorrection) setDeleteSelectionConfirm(null);
+        }}
       />
     </div>
   );

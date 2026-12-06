@@ -8,6 +8,7 @@ import {
   Copy,
   FileSearch,
   ListOrdered,
+  Scissors,
   Sparkles,
   Square,
 } from 'lucide-react';
@@ -22,11 +23,23 @@ import {
   buildAnalysisStartText,
   extractCandidateHeadings,
 } from '@/lib/documents/file-reader';
+import { cleanStoredDocumentPages } from '@/lib/documents/page-cleaner';
+import { getEnabledModels, getReadyTextProviders } from '@/lib/ai/provider-filters';
 import { recordAppError } from '@/lib/errors/error-logger';
+import { resolvePromptForFunction } from '@/lib/prompts-library/function-bindings';
 import { getRepository } from '@/lib/repositories';
 import {
+  buildTocTextFromSections,
+  findAffectedTranslatedSectionsOnSync,
+  sectionsListSignature,
+  splitDraftSectionIntoParts,
+  syncDraftIndexToTranslationSections,
+} from '@/lib/translation/split-section';
+import {
   computeCostUsd,
+  countWordsInText,
   getFullSectionText,
+  getSectionMetrics,
 } from '@/lib/translation/text-utils';
 import type {
   AIProviderConfig,
@@ -37,12 +50,23 @@ import type {
   SectionType,
 } from '@/lib/types/domain';
 import {
+  cn,
   formatDateTime,
   formatNumber,
   formatUsd,
   generateId,
   parseJsonResponseSafely,
 } from '@/lib/utils';
+
+const HEADING_LEVEL_OPTIONS: Array<{
+  value: 1 | 2 | 3 | 4;
+  label: string;
+}> = [
+  { value: 1, label: 'H1 · 24px' },
+  { value: 2, label: 'H2 · 20px' },
+  { value: 3, label: 'H3 · 16px' },
+  { value: 4, label: 'H4 · 14px' },
+];
 
 const SECTION_TYPE_LABEL: Record<SectionType, { label: string; tone: StatusTone }> = {
   portada: { label: 'Portada', tone: 'neutral' },
@@ -81,38 +105,54 @@ export function AnalysisTab({
   onUpdated: () => Promise<void>;
   onGoToTranslate: () => void;
 }) {
-  const { notify } = useApp();
+  const { notify, navigate } = useApp();
   const textProviders = React.useMemo(
-    () => providers.filter((p) => p.kind === 'text' && p.enabled),
+    () => getReadyTextProviders(providers),
     [providers]
   );
 
-  const [selectedProviderId, setSelectedProviderId] = React.useState<ProviderId>(
-    () => analysis?.providerId ?? textProviders[0]?.id ?? 'gemini'
+  const [selectedProviderId, setSelectedProviderId] = React.useState<string>(
+    () => analysis?.providerId ?? textProviders[0]?.id ?? ''
   );
   const activeProvider = React.useMemo(
     () =>
       textProviders.find((p) => p.id === selectedProviderId) ??
       textProviders[0] ??
-      providers.find((p) => p.id === 'gemini'),
-    [textProviders, selectedProviderId, providers]
+      null,
+    [textProviders, selectedProviderId]
+  );
+
+  const availableModels = React.useMemo(
+    () => (activeProvider ? getEnabledModels(activeProvider) : []),
+    [activeProvider]
   );
 
   const [selectedModelId, setSelectedModelId] = React.useState<string>(
-    () => analysis?.modelId ?? activeProvider?.defaultModelId ?? activeProvider?.models[0]?.id ?? ''
+    () => analysis?.modelId ?? ''
   );
 
   const effectiveModelId = React.useMemo(() => {
-    if (!activeProvider) return '';
-    if (activeProvider.models.some((m) => m.id === selectedModelId)) {
+    if (!activeProvider || availableModels.length === 0) return '';
+    if (availableModels.some((m) => m.id === selectedModelId)) {
       return selectedModelId;
     }
-    return activeProvider.defaultModelId || activeProvider.models[0]?.id || '';
-  }, [activeProvider, selectedModelId]);
+    if (availableModels.some((m) => m.id === activeProvider.defaultModelId)) {
+      return activeProvider.defaultModelId;
+    }
+    return availableModels[0]?.id ?? '';
+  }, [activeProvider, availableModels, selectedModelId]);
 
   const [analyzing, setAnalyzing] = React.useState(false);
   const [confirmReanalyzeOpen, setConfirmReanalyzeOpen] = React.useState(false);
   const [copiedToc, setCopiedToc] = React.useState(false);
+  const [splitCounts, setSplitCounts] = React.useState<Record<string, number>>({});
+  const [splittingSectionId, setSplittingSectionId] = React.useState<string | null>(
+    null
+  );
+  const [syncingToTranslate, setSyncingToTranslate] = React.useState(false);
+  const [confirmSyncAffected, setConfirmSyncAffected] = React.useState<
+    DocumentSection[] | null
+  >(null);
   const [analysisError, setAnalysisError] = React.useState<{
     code: string;
     message: string;
@@ -135,6 +175,9 @@ export function AnalysisTab({
     setAnalyzing(true);
     setAnalysisError(null);
     try {
+      const analysisPromptRecord = await resolvePromptForFunction('doc-analysis').catch(
+        () => undefined
+      );
       const requestAnalyze = async (startText: string, candidatesText: string) => {
         const res = await fetch('/api/ai/analyze', {
           method: 'POST',
@@ -146,6 +189,8 @@ export function AnalysisTab({
             pageCount: document.pageCount,
             startText,
             candidatesText,
+            documentTitle: document.title,
+            customPromptTemplate: analysisPromptRecord?.content || undefined,
           }),
         });
 
@@ -153,6 +198,8 @@ export function AnalysisTab({
           error?: string;
           analysis?: {
             title: string;
+            titleEs?: string;
+            subtitleEs?: string;
             author?: string;
             detectedLanguage: string;
             documentType: string;
@@ -166,9 +213,11 @@ export function AnalysisTab({
           sections?: Array<{
             order: number;
             title: string;
+            translatedTitle?: string;
+            sourceHeading?: string;
             startPage: number;
             endPage: number;
-            level: 1 | 2 | 3;
+            level: 1 | 2 | 3 | 4;
             type: SectionType;
           }>;
           tokensIn?: number;
@@ -252,33 +301,40 @@ export function AnalysisTab({
       const now = new Date().toISOString();
 
       const repo = getRepository();
-      await repo.deleteSectionsByDocument(document.id);
-
-      const newSections: DocumentSection[] = payload.sections.map((s) => {
+      const draftSections: DocumentSection[] = payload.sections.map((s) => {
         const defaultSelected =
           s.type === 'capitulo' || s.type === 'anexo' || s.type === 'otro';
-        const pseudoSection: DocumentSection = {
+        const resolvedLevel: 1 | 2 | 3 | 4 =
+          s.level === 2 || s.level === 3 || s.level === 4 ? s.level : 1;
+        return {
           id: generateId(),
           documentId: document.id,
           order: s.order,
           title: s.title,
+          translatedTitle: s.translatedTitle,
+          sourceHeading: s.sourceHeading,
           startPage: s.startPage,
           endPage: s.endPage,
-          level: s.level,
+          level: resolvedLevel,
           type: s.type,
           selectedForTranslation: defaultSelected,
           isTranslated: false,
           wordCount: 0,
         };
-        const text = getFullSectionText(document.pages, pseudoSection);
-        const words = text ? text.split(/\s+/).filter(Boolean).length : 0;
-        return { ...pseudoSection, wordCount: words };
+      });
+
+      const newSections: DocumentSection[] = draftSections.map((sec) => {
+        const text = getFullSectionText(document.pages, sec, draftSections);
+        const words = text ? countWordsInText(text) : 0;
+        return { ...sec, wordCount: words };
       });
 
       const newAnalysis: DocumentAnalysis = {
         id: analysis?.id ?? generateId(),
         documentId: document.id,
         title: payload.analysis.title,
+        titleEs: payload.analysis.titleEs,
+        subtitleEs: payload.analysis.subtitleEs,
         author: payload.analysis.author,
         detectedLanguage: payload.analysis.detectedLanguage,
         documentType: payload.analysis.documentType,
@@ -286,8 +342,9 @@ export function AnalysisTab({
         bookSummary: payload.analysis.bookSummary,
         methodology: payload.analysis.methodology,
         idealClient: payload.analysis.idealClient,
-        tableOfContentsText: payload.analysis.tableOfContentsText,
+        tableOfContentsText: buildTocTextFromSections(newSections),
         tocSource: payload.analysis.tocSource,
+        draftSections: newSections,
         analyzedAt: now,
         providerId: activeProvider.id,
         modelId: actualModelId,
@@ -298,8 +355,8 @@ export function AnalysisTab({
         costUsd: analysisCost,
       };
 
+      // Stage new index inside analysis.draftSections; Traducir only syncs when user clicks "Ir a Traducir por capítulos"
       await repo.saveAnalysis(newAnalysis);
-      await repo.saveSections(newSections);
       await repo.saveDocument({
         ...document,
         sourceLanguage: newAnalysis.detectedLanguage,
@@ -313,7 +370,7 @@ export function AnalysisTab({
         entityType: 'document',
         entityId: document.id,
         title: `Estructura analizada: ${document.title}`,
-        detail: `${newSections.length} capítulos/secciones detectados (${newAnalysis.detectedLanguage}) · Modelo: ${actualModelId}`,
+        detail: `${newSections.length} capítulos detectados (${newAnalysis.detectedLanguage}) · Modelo: ${actualModelId}`,
         costUsd: analysisCost,
         createdAt: now,
       });
@@ -326,7 +383,7 @@ export function AnalysisTab({
           : 'Análisis completado',
         description: payload.fallbackTriggered
           ? payload.fallbackReason
-          : `Resumen general e índice listos (${newSections.length} capítulos/partes).`,
+          : `Resumen e índice listos (${newSections.length} capítulos). Pulsa «Ir a Traducir por capítulos» al final del índice para enviarlos a Traducir.`,
       });
     } catch (err) {
       const httpStatus = (err as { httpStatus?: number } | null)?.httpStatus;
@@ -353,53 +410,116 @@ export function AnalysisTab({
     }
   };
 
-  const toggleSectionSelected = async (sec: DocumentSection) => {
-    await getRepository().updateSection({
-      ...sec,
-      selectedForTranslation: !sec.selectedForTranslation,
-    });
+  const orderedSections = React.useMemo(() => {
+    const source =
+      analysis?.draftSections && analysis.draftSections.length > 0
+        ? analysis.draftSections
+        : sections;
+    return [...source].sort((a, b) => a.order - b.order);
+  }, [analysis, sections]);
+
+  const hasPendingSync = React.useMemo(() => {
+    if (orderedSections.length === 0) return false;
+    if (sections.length === 0) return true;
+    return sectionsListSignature(orderedSections) !== sectionsListSignature(sections);
+  }, [orderedSections, sections]);
+
+  const saveWorkingSections = async (nextSections: DocumentSection[]) => {
+    const repo = getRepository();
+    if (analysis) {
+      await repo.saveAnalysis({
+        ...analysis,
+        draftSections: nextSections,
+        tableOfContentsText: buildTocTextFromSections(nextSections),
+      });
+    } else {
+      await repo.saveSections(nextSections);
+    }
     await onUpdated();
+  };
+
+  const toggleSectionSelected = async (sec: DocumentSection) => {
+    const updated = orderedSections.map((s) =>
+      s.id === sec.id
+        ? { ...s, selectedForTranslation: !s.selectedForTranslation }
+        : s
+    );
+    await saveWorkingSections(updated);
   };
 
   const updateSectionTitle = async (sec: DocumentSection, newTitle: string) => {
     const clean = newTitle.trim();
     if (!clean || clean === sec.title) return;
-    await getRepository().updateSection({ ...sec, title: clean });
-    await onUpdated();
+    const updated = orderedSections.map((s) =>
+      s.id === sec.id ? { ...s, title: clean } : s
+    );
+    await saveWorkingSections(updated);
+  };
+
+  const updateSectionLevel = async (
+    sec: DocumentSection,
+    nextLevel: 1 | 2 | 3 | 4
+  ) => {
+    if ((sec.level ?? 1) === nextLevel) return;
+    const updated = orderedSections.map((s) =>
+      s.id === sec.id ? { ...s, level: nextLevel } : s
+    );
+    await saveWorkingSections(updated);
   };
 
   const selectChaptersOnly = async () => {
-    const repo = getRepository();
-    const updated = sections.map((s) => ({
+    const updated = orderedSections.map((s) => ({
       ...s,
       selectedForTranslation:
         s.type === 'capitulo' || s.type === 'anexo' || s.type === 'otro',
     }));
-    await repo.saveSections(updated);
-    await onUpdated();
+    await saveWorkingSections(updated);
   };
 
   const selectAll = async (selected: boolean) => {
-    const repo = getRepository();
-    const updated = sections.map((s) => ({
+    const updated = orderedSections.map((s) => ({
       ...s,
       selectedForTranslation: selected,
     }));
-    await repo.saveSections(updated);
-    await onUpdated();
+    await saveWorkingSections(updated);
   };
 
-  const selectedCount = sections.filter((s) => s.selectedForTranslation).length;
+  const selectedCount = orderedSections.filter((s) => s.selectedForTranslation).length;
 
-  const fallbackTocText = React.useMemo(
-    () =>
-      sections
-        .map((s, idx) => `${s.level > 1 ? '   ' : ''}${idx + 1}. ${s.title}`)
-        .join('\n'),
-    [sections]
+  const cleanedDocPages = React.useMemo(
+    () => cleanStoredDocumentPages(document.pages),
+    [document.pages]
   );
 
-  const displayTocText = analysis?.tableOfContentsText?.trim() || fallbackTocText;
+  const docTotals = React.useMemo(() => {
+    const fullDocText = cleanedDocPages.map((p) => p.text).join('\n\n');
+    return {
+      pageCount: document.pageCount,
+      wordCount: countWordsInText(fullDocText),
+      charCount: fullDocText.length,
+    };
+  }, [document.pageCount, cleanedDocPages]);
+
+  const sectionMetricsMap = React.useMemo(() => {
+    const map = new Map<
+      string,
+      { pageSpan: number; wordCount: number; charCount: number }
+    >();
+    for (const sec of orderedSections) {
+      map.set(sec.id, getSectionMetrics(cleanedDocPages, sec, orderedSections));
+    }
+    return map;
+  }, [orderedSections, cleanedDocPages]);
+
+  const fallbackTocText = React.useMemo(
+    () => buildTocTextFromSections(orderedSections),
+    [orderedSections]
+  );
+
+  const displayTocText =
+    orderedSections.length > 0
+      ? fallbackTocText
+      : analysis?.tableOfContentsText?.trim() || '';
 
   const handleCopyToc = async () => {
     if (!displayTocText) return;
@@ -411,6 +531,78 @@ export function AnalysisTab({
     } catch {
       notify({ tone: 'error', title: 'No se pudo copiar el índice' });
     }
+  };
+
+  const executeSplitSection = async (sec: DocumentSection, parts: number) => {
+    setSplittingSectionId(sec.id);
+    try {
+      const result = await splitDraftSectionIntoParts({
+        document,
+        analysis,
+        sections: orderedSections,
+        targetSection: sec,
+        requestedParts: parts,
+      });
+      await onUpdated();
+      notify({
+        tone: 'success',
+        title: `Capítulo dividido en ${result.createdCount} partes`,
+        description:
+          'Cuando termines tus ajustes, pulsa «Ir a Traducir por capítulos» al final del índice.',
+      });
+    } catch (err) {
+      notify({
+        tone: 'error',
+        title: 'No se pudo dividir el capítulo',
+        description: err instanceof Error ? err.message : undefined,
+      });
+    } finally {
+      setSplittingSectionId(null);
+    }
+  };
+
+  const executeSyncAndGoToTranslate = async () => {
+    if (orderedSections.length === 0) return;
+    setSyncingToTranslate(true);
+    try {
+      await syncDraftIndexToTranslationSections({
+        document,
+        analysis,
+        draftSections: orderedSections,
+        committedSections: sections,
+      });
+      await onUpdated();
+      onGoToTranslate();
+    } catch (err) {
+      notify({
+        tone: 'error',
+        title: 'No se pudo sincronizar el índice con Traducir',
+        description: err instanceof Error ? err.message : undefined,
+      });
+    } finally {
+      setSyncingToTranslate(false);
+    }
+  };
+
+  const handleGoToTranslateClick = async () => {
+    if (orderedSections.length === 0) return;
+    if (!hasPendingSync && sections.length > 0) {
+      onGoToTranslate();
+      return;
+    }
+
+    const affected = await findAffectedTranslatedSectionsOnSync({
+      documentId: document.id,
+      draftSections: orderedSections,
+      committedSections: sections,
+    });
+
+    if (affected.length > 0) {
+      setConfirmSyncAffected(affected);
+      return;
+    }
+
+    await executeSyncAndGoToTranslate();
   };
 
   return (
@@ -435,7 +627,7 @@ export function AnalysisTab({
                 void handleRunAnalysis();
               }
             }}
-            disabled={textProviders.length === 0}
+            disabled={textProviders.length === 0 || !effectiveModelId}
           >
             <Sparkles className="w-4 h-4" />
             <span>{analysis ? 'Re-analizar estructura' : 'Analizar estructura'}</span>
@@ -443,9 +635,20 @@ export function AnalysisTab({
         </CardHeader>
         <CardBody className="space-y-4">
           {textProviders.length === 0 && (
-            <AlertBanner tone="warning" title="Sin proveedor de texto activo">
-              Activa al menos un proveedor de IA de texto en Configuración &gt; Proveedores de
-              IA para analizar documentos.
+            <AlertBanner
+              tone="warning"
+              title="Sin proveedor activo y verificado"
+              action={
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => navigate('/configuracion')}
+                >
+                  Ir a Configuración
+                </Button>
+              }
+            >
+              Activa al menos un proveedor de IA y verifica su conexión con &laquo;Probar conexión&raquo; en Configuración &gt; Proveedores de IA para habilitar los modelos aquí.
             </AlertBanner>
           )}
 
@@ -455,7 +658,8 @@ export function AnalysisTab({
               <SelectInput
                 id="analyze-provider"
                 value={activeProvider?.id ?? ''}
-                onChange={(e) => setSelectedProviderId(e.target.value as ProviderId)}
+                disabled={textProviders.length === 0}
+                onChange={(e) => setSelectedProviderId(e.target.value)}
               >
                 {textProviders.map((p) => (
                   <option key={p.id} value={p.id}>
@@ -469,9 +673,10 @@ export function AnalysisTab({
               <SelectInput
                 id="analyze-model"
                 value={effectiveModelId}
+                disabled={availableModels.length === 0}
                 onChange={(e) => setSelectedModelId(e.target.value)}
               >
-                {(activeProvider?.models ?? []).map((m) => (
+                {availableModels.map((m) => (
                   <option key={m.id} value={m.id}>
                     {m.label} ({m.id})
                   </option>
@@ -491,13 +696,14 @@ export function AnalysisTab({
                   size="sm"
                   variant="secondary"
                   loading={analyzing}
+                  disabled={!effectiveModelId}
                   onClick={() => void handleRunAnalysis()}
                 >
                   Reintentar análisis
                 </Button>
                 {activeProvider?.id === 'gemini' &&
                   effectiveModelId !== 'gemini-3.5-flash-lite' &&
-                  activeProvider.models.some((m) => m.id === 'gemini-3.5-flash-lite') && (
+                  availableModels.some((m) => m.id === 'gemini-3.5-flash-lite') && (
                     <Button
                       size="sm"
                       variant="primary"
@@ -524,7 +730,7 @@ export function AnalysisTab({
                   <span className="text-xs text-[var(--text-muted)] block">Autor</span>
                   <p className="text-[var(--text)]">{analysis.author || 'No especificado'}</p>
                 </div>
-                <div className="flex items-center gap-6">
+                <div className="flex items-center gap-6 flex-wrap">
                   <div>
                     <span className="text-xs text-[var(--text-muted)] block">
                       Idioma original
@@ -536,6 +742,24 @@ export function AnalysisTab({
                   <div>
                     <span className="text-xs text-[var(--text-muted)] block">Tipo</span>
                     <p className="text-[var(--text)]">{analysis.documentType}</p>
+                  </div>
+                  <div>
+                    <span className="text-xs text-[var(--text-muted)] block">
+                      Total de páginas
+                    </span>
+                    <p className="font-medium text-[var(--text)] tabular-nums">
+                      {formatNumber(docTotals.pageCount)}{' '}
+                      {docTotals.pageCount === 1 ? 'página' : 'páginas'}
+                    </p>
+                  </div>
+                  <div>
+                    <span className="text-xs text-[var(--text-muted)] block">
+                      Palabras / Caracteres
+                    </span>
+                    <p className="text-[var(--text)] tabular-nums">
+                      {formatNumber(docTotals.wordCount)} palabras ·{' '}
+                      {formatNumber(docTotals.charCount)} car.
+                    </p>
                   </div>
                 </div>
               </div>
@@ -577,7 +801,7 @@ export function AnalysisTab({
         </CardBody>
       </Card>
 
-      {!analysis && sections.length === 0 ? (
+      {!analysis && orderedSections.length === 0 ? (
         <Card>
           <CardBody className="py-10 text-center text-sm text-[var(--text-muted)]">
             <FileSearch className="w-8 h-8 mx-auto mb-2 opacity-60" />
@@ -652,18 +876,18 @@ export function AnalysisTab({
             </Card>
           )}
 
-          {/* Índice puro texto (solo lectura visual, antes de traducir) */}
-          {(displayTocText || sections.length > 0) && (
+          {/* Índice del libro en tabla blanca sin columna Rango, con botones al final */}
+          {(displayTocText || orderedSections.length > 0) && (
             <Card>
               <CardHeader className="flex-wrap">
                 <div className="flex items-center gap-2.5 flex-wrap">
                   <ListOrdered className="w-4 h-4 text-[var(--primary)]" />
                   <div>
                     <h3 className="text-base font-medium text-[var(--text)]">
-                      Índice del libro
+                      Índice del libro ({orderedSections.length})
                     </h3>
                     <p className="text-xs text-[var(--text-muted)] mt-0.5">
-                      Vista textual limpia de la estructura del documento.
+                      Revisa páginas y palabras por capítulo. Divide cualquier capítulo extenso aquí antes de enviarlo a Traducir.
                     </p>
                   </div>
                   {analysis?.tocSource && (
@@ -677,51 +901,210 @@ export function AnalysisTab({
                     />
                   )}
                 </div>
-                <div className="flex items-center gap-2">
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    onClick={() => void handleCopyToc()}
-                  >
-                    {copiedToc ? (
-                      <Check className="w-3.5 h-3.5" />
-                    ) : (
-                      <Copy className="w-3.5 h-3.5" />
-                    )}
-                    <span>{copiedToc ? 'Copiado' : 'Copiar índice'}</span>
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="primary"
-                    onClick={onGoToTranslate}
-                    disabled={sections.length === 0}
-                  >
-                    Ir a Traducir por capítulos
-                  </Button>
-                </div>
               </CardHeader>
-              <CardBody>
-                <pre className="p-4 rounded-[6px] border border-[var(--border)] bg-[var(--surface-secondary)] text-sm text-[var(--text)] whitespace-pre-wrap leading-relaxed max-h-[420px] overflow-y-auto font-sans">
-                  {displayTocText}
-                </pre>
+              <CardBody className="p-0">
+                {orderedSections.length > 0 ? (
+                  <div className="overflow-x-auto bg-[var(--surface)]">
+                    <table className="w-full text-sm text-left border-collapse">
+                      <thead>
+                        <tr className="border-b border-[var(--border)] bg-[var(--surface)] text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                          <th className="py-2.5 px-4 w-10">#</th>
+                          <th className="py-2.5 px-3 whitespace-nowrap">
+                            Cabecera
+                          </th>
+                          <th className="py-2.5 px-3">Capítulo / Sección</th>
+                          <th className="py-2.5 px-3 whitespace-nowrap text-right">
+                            Páginas
+                          </th>
+                          <th className="py-2.5 px-3 whitespace-nowrap text-right">
+                            Palabras
+                          </th>
+                          <th className="py-2.5 px-3 whitespace-nowrap text-right">
+                            Caracteres
+                          </th>
+                          <th className="py-2.5 px-4 whitespace-nowrap text-right">
+                            Dividir en partes
+                          </th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[var(--border)] bg-[var(--surface)]">
+                        {orderedSections.map((sec, idx) => {
+                          const metrics = sectionMetricsMap.get(sec.id) ?? {
+                            pageSpan: Math.max(1, sec.endPage - sec.startPage + 1),
+                            wordCount: sec.wordCount || 0,
+                            charCount: 0,
+                          };
+                          const splitValue = splitCounts[sec.id] ?? 2;
+                          const secLevel: 1 | 2 | 3 | 4 =
+                            sec.level === 2 || sec.level === 3 || sec.level === 4
+                              ? sec.level
+                              : 1;
+
+                          return (
+                            <tr
+                              key={sec.id}
+                              className="hover:bg-[var(--surface-secondary)]/50 transition-colors"
+                            >
+                              <td className="py-2.5 px-4 text-xs text-[var(--text-muted)] tabular-nums">
+                                {idx + 1}
+                              </td>
+                              <td className="py-2.5 px-3 whitespace-nowrap">
+                                <select
+                                  value={secLevel}
+                                  aria-label={`Cabecera para ${sec.title}`}
+                                  onChange={(e) => {
+                                    const val = Number(e.target.value);
+                                    const nextLevel: 1 | 2 | 3 | 4 =
+                                      val === 4
+                                        ? 4
+                                        : val === 3
+                                          ? 3
+                                          : val === 2
+                                            ? 2
+                                            : 1;
+                                    void updateSectionLevel(sec, nextLevel);
+                                  }}
+                                  className={cn(
+                                    'h-7 px-2 text-xs font-medium rounded-[5px] border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] cursor-pointer focus:outline-none focus:border-[var(--primary)]',
+                                    secLevel === 1 && 'font-semibold',
+                                    secLevel >= 2 && 'text-[var(--text-muted)]'
+                                  )}
+                                >
+                                  {HEADING_LEVEL_OPTIONS.map((opt) => (
+                                    <option key={opt.value} value={opt.value}>
+                                      {opt.label}
+                                    </option>
+                                  ))}
+                                </select>
+                              </td>
+                              <td className="py-2.5 px-3 min-w-[240px]">
+                                <div
+                                  className={cn(
+                                    'text-[var(--text)] transition-all',
+                                    secLevel === 1 && 'font-semibold',
+                                    secLevel === 2 && 'pl-4 font-medium',
+                                    secLevel === 3 && 'pl-8 font-normal',
+                                    secLevel === 4 &&
+                                      'pl-12 font-normal text-[var(--text-muted)]'
+                                  )}
+                                >
+                                  {sec.title}
+                                </div>
+                              </td>
+                              <td className="py-2.5 px-3 text-xs font-medium text-[var(--text)] whitespace-nowrap text-right tabular-nums">
+                                {metrics.pageSpan}{' '}
+                                {metrics.pageSpan === 1 ? 'pág.' : 'págs.'}
+                              </td>
+                              <td className="py-2.5 px-3 text-xs font-medium text-[var(--text)] whitespace-nowrap text-right tabular-nums">
+                                {formatNumber(metrics.wordCount)}
+                              </td>
+                              <td className="py-2.5 px-3 text-xs text-[var(--text-muted)] whitespace-nowrap text-right tabular-nums">
+                                {formatNumber(metrics.charCount)}
+                              </td>
+                              <td className="py-2.5 px-4 whitespace-nowrap text-right">
+                                <div className="inline-flex items-center justify-end gap-1.5">
+                                  <input
+                                    type="number"
+                                    min={2}
+                                    max={20}
+                                    value={splitValue}
+                                    disabled={splittingSectionId === sec.id}
+                                    onChange={(e) => {
+                                      const val = Number(e.target.value);
+                                      setSplitCounts((prev) => ({
+                                        ...prev,
+                                        [sec.id]: Number.isFinite(val)
+                                          ? Math.max(2, Math.min(20, val))
+                                          : 2,
+                                      }));
+                                    }}
+                                    aria-label={`Cantidad de partes para ${sec.title}`}
+                                    className="w-12 h-7 px-1.5 text-center text-xs rounded-[5px] border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] tabular-nums focus:outline-none focus:border-[var(--primary)]"
+                                  />
+                                  <Button
+                                    size="sm"
+                                    variant="secondary"
+                                    loading={splittingSectionId === sec.id}
+                                    disabled={Boolean(splittingSectionId)}
+                                    onClick={() => void executeSplitSection(sec, splitValue)}
+                                    title={`Dividir "${sec.title}" en ${splitValue} partes`}
+                                  >
+                                    <Scissors className="w-3 h-3" />
+                                    <span>Dividir</span>
+                                  </Button>
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                ) : (
+                  <div className="p-4 bg-[var(--surface)]">
+                    <pre className="text-sm text-[var(--text)] whitespace-pre-wrap leading-relaxed font-sans">
+                      {displayTocText}
+                    </pre>
+                  </div>
+                )}
+
+                {/* Bottom Action Bar at the end of the Index */}
+                <div className="flex items-center justify-between gap-3 flex-wrap px-4 py-3 border-t border-[var(--border)] bg-[var(--surface)] rounded-b-[8px]">
+                  <div className="flex items-center gap-2 text-xs text-[var(--text-muted)]">
+                    <span>
+                      {orderedSections.length}{' '}
+                      {orderedSections.length === 1 ? 'capítulo' : 'capítulos'} en el índice
+                    </span>
+                    {hasPendingSync && (
+                      <StatusBadge
+                        tone="warning"
+                        label="Pendiente de enviar a Traducir"
+                      />
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => void handleCopyToc()}
+                      disabled={!displayTocText}
+                    >
+                      {copiedToc ? (
+                        <Check className="w-3.5 h-3.5" />
+                      ) : (
+                        <Copy className="w-3.5 h-3.5" />
+                      )}
+                      <span>{copiedToc ? 'Copiado' : 'Copiar índice'}</span>
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      loading={syncingToTranslate}
+                      onClick={() => void handleGoToTranslateClick()}
+                      disabled={orderedSections.length === 0 || Boolean(splittingSectionId)}
+                    >
+                      <span>Ir a Traducir por capítulos</span>
+                    </Button>
+                  </div>
+                </div>
               </CardBody>
             </Card>
           )}
 
           {/* Ajuste avanzado colapsado por si el usuario quiere editar títulos o capítulos */}
-          {sections.length > 0 && (
+          {orderedSections.length > 0 && (
             <details className="rounded-[8px] border border-[var(--border)] bg-[var(--surface)]">
               <summary className="px-4 py-3 text-xs font-medium text-[var(--text-muted)] hover:text-[var(--text)] cursor-pointer select-none flex items-center justify-between">
                 <span>
-                  Ajuste avanzado de capítulos detectados ({sections.length} entradas ·{' '}
+                  Ajuste avanzado de capítulos detectados ({orderedSections.length} entradas ·{' '}
                   {selectedCount} marcadas para traducir)
                 </span>
               </summary>
               <div className="px-4 pb-4 pt-2 border-t border-[var(--border)] space-y-3">
                 <div className="flex items-center justify-between flex-wrap gap-2">
                   <p className="text-xs text-[var(--text-muted)]">
-                    También puedes seleccionar o traducir capítulos directamente desde la pestaña{' '}
-                    <strong>Traducir</strong>.
+                    Los cambios realizados aquí se aplicarán en <strong>Traducir</strong> al pulsar{' '}
+                    <strong>Ir a Traducir por capítulos</strong>.
                   </p>
                   <div className="flex items-center gap-2 flex-wrap">
                     <Button size="sm" variant="secondary" onClick={selectChaptersOnly}>
@@ -738,8 +1121,13 @@ export function AnalysisTab({
                   </div>
                 </div>
                 <div className="divide-y divide-[var(--border)] border border-[var(--border)] rounded-[6px]">
-                  {sections.map((sec) => {
+                  {orderedSections.map((sec) => {
                     const typeMeta = SECTION_TYPE_LABEL[sec.type] ?? SECTION_TYPE_LABEL.otro;
+                    const metrics = sectionMetricsMap.get(sec.id) ?? {
+                      pageSpan: Math.max(1, sec.endPage - sec.startPage + 1),
+                      wordCount: sec.wordCount || 0,
+                      charCount: 0,
+                    };
                     return (
                       <div
                         key={sec.id}
@@ -748,16 +1136,19 @@ export function AnalysisTab({
                         <input
                           type="checkbox"
                           checked={sec.selectedForTranslation}
-                          onChange={() => toggleSectionSelected(sec)}
+                          onChange={() => void toggleSectionSelected(sec)}
                           aria-label={`Seleccionar ${sec.title}`}
                           className="mt-1 rounded border-[var(--border)] cursor-pointer"
                         />
                         <div className="flex-1 min-w-0">
                           <div className="flex items-center gap-2 flex-wrap">
+                            <span className="text-[11px] font-mono-code font-semibold px-1.5 py-0.5 rounded-[4px] border border-[var(--border)] bg-[var(--surface-secondary)] text-[var(--text-muted)] shrink-0">
+                              H{sec.level ?? 1}
+                            </span>
                             <input
                               type="text"
                               defaultValue={sec.title}
-                              onBlur={(e) => updateSectionTitle(sec, e.target.value)}
+                              onBlur={(e) => void updateSectionTitle(sec, e.target.value)}
                               aria-label={`Título de sección ${sec.order}`}
                               className="text-sm font-medium text-[var(--text)] bg-transparent border-b border-transparent hover:border-[var(--border)] focus:border-[var(--primary)] focus:outline-none min-w-[220px] flex-1"
                             />
@@ -767,8 +1158,10 @@ export function AnalysisTab({
                             )}
                           </div>
                           <p className="text-xs text-[var(--text-muted)] mt-1 tabular-nums">
-                            Páginas {sec.startPage}–{sec.endPage} ·{' '}
-                            {formatNumber(sec.wordCount)} palabras · Nivel {sec.level}
+                            {metrics.pageSpan}{' '}
+                            {metrics.pageSpan === 1 ? 'página' : 'páginas'} ·{' '}
+                            {formatNumber(metrics.wordCount)} palabras ·{' '}
+                            {formatNumber(metrics.charCount)} caracteres
                           </p>
                         </div>
                       </div>
@@ -783,7 +1176,7 @@ export function AnalysisTab({
       <ConfirmModal
         open={confirmReanalyzeOpen}
         title="Re-analizar estructura del documento"
-        description="¿Deseas volver a analizar este documento? Se regenerará el resumen general, el índice y la lista de capítulos."
+        description="¿Deseas volver a analizar este documento? Se regenerará el resumen general y el índice en esta pestaña (los capítulos no modificados conservarán su traducción cuando pulses «Ir a Traducir por capítulos»)."
         confirmLabel="Sí, re-analizar"
         danger
         loading={analyzing}
@@ -792,6 +1185,20 @@ export function AnalysisTab({
           void handleRunAnalysis();
         }}
         onCancel={() => setConfirmReanalyzeOpen(false)}
+      />
+
+      <ConfirmModal
+        open={Boolean(confirmSyncAffected)}
+        title="Actualizar capítulos en Traducir"
+        description={`Se conservarán intactas todas las traducciones de los capítulos que no modificaste. Solo pasarán a Pendiente los capítulos nuevos o divididos (${confirmSyncAffected?.map((s) => s.title).join(', ') ?? ''}). ¿Deseas continuar?`}
+        confirmLabel="Actualizar y pasar a Traducir"
+        danger
+        loading={syncingToTranslate}
+        onConfirm={() => {
+          setConfirmSyncAffected(null);
+          void executeSyncAndGoToTranslate();
+        }}
+        onCancel={() => setConfirmSyncAffected(null)}
       />
     </div>
   );

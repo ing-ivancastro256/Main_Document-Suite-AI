@@ -18,6 +18,18 @@ export function stripEmbeddedBase64DataUris(rawHtml: string): string {
   return rawHtml.replace(/data:[^"'()\s<>]+;base64,[A-Za-z0-9+/=_-]+/gi, 'data:stripped;base64,');
 }
 
+export function preprocessHtmlForDigest(rawHtml: string): string {
+  let out = stripEmbeddedBase64DataUris(rawHtml);
+  // Strip huge non-base64 data URIs (e.g., inline URL-encoded SVG/fonts > 200 chars)
+  out = out.replace(/data:[^"'()\s<>]{1,120},[^"'()\s<>]{200,}/gi, 'data:stripped,');
+  // Strip <script> and <noscript> blocks (often several MB of bundled JS/JSON in saved web pages)
+  out = out.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '');
+  out = out.replace(/<noscript\b[^>]*>[\s\S]*?<\/noscript>/gi, '');
+  // Truncate huge inline SVG path coordinates (keep element classes/styles intact)
+  out = out.replace(/\b(d|points)=(["'])[^"']{250,}\2/gi, '$1=$2M0 0$2');
+  return out;
+}
+
 const TAILWIND_DEFAULT_PALETTE_RE =
   /^--color-(?:slate|gray|zinc|neutral|stone|red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose)-\d{2,3}$/i;
 
@@ -68,14 +80,22 @@ function detectScopeFromContext(stack: string[]): 'light' | 'dark' | 'neutral' {
 
 function splitCssDeclarations(blockBody: string): Array<{ prop: string; val: string }> {
   const results: Array<{ prop: string; val: string }> = [];
-  let current = '';
+  let chunkStart = 0;
   let parenDepth = 0;
   let quote: string | null = null;
+
+  const pushDecl = (rawDecl: string) => {
+    const colonIdx = rawDecl.indexOf(':');
+    if (colonIdx > 0) {
+      const prop = rawDecl.slice(0, colonIdx).trim();
+      const val = rawDecl.slice(colonIdx + 1).trim();
+      if (prop && val) results.push({ prop, val });
+    }
+  };
 
   for (let i = 0; i < blockBody.length; i += 1) {
     const ch = blockBody[i];
     if (quote) {
-      current += ch;
       if (ch === quote && blockBody[i - 1] !== '\\') {
         quote = null;
       }
@@ -83,31 +103,19 @@ function splitCssDeclarations(blockBody: string): Array<{ prop: string; val: str
     }
     if (ch === '"' || ch === "'") {
       quote = ch;
-      current += ch;
       continue;
     }
     if (ch === '(') parenDepth += 1;
     else if (ch === ')') parenDepth = Math.max(0, parenDepth - 1);
 
     if (ch === ';' && parenDepth === 0) {
-      const colonIdx = current.indexOf(':');
-      if (colonIdx > 0) {
-        const prop = current.slice(0, colonIdx).trim();
-        const val = current.slice(colonIdx + 1).trim();
-        if (prop && val) results.push({ prop, val });
-      }
-      current = '';
-    } else {
-      current += ch;
+      pushDecl(blockBody.slice(chunkStart, i));
+      chunkStart = i + 1;
     }
   }
-  if (current.trim()) {
-    const colonIdx = current.indexOf(':');
-    if (colonIdx > 0) {
-      const prop = current.slice(0, colonIdx).trim();
-      const val = current.slice(colonIdx + 1).trim();
-      if (prop && val) results.push({ prop, val });
-    }
+  if (chunkStart < blockBody.length) {
+    const tail = blockBody.slice(chunkStart).trim();
+    if (tail) pushDecl(tail);
   }
   return results;
 }
@@ -119,45 +127,42 @@ function walkCssBlocks(
 ) {
   const clean = stripCssComments(cssText);
   const stack: string[] = [];
-  let buffer = '';
+  let chunkStart = 0;
   let quote: string | null = null;
 
   for (let i = 0; i < clean.length; i += 1) {
     const ch = clean[i];
     if (quote) {
-      buffer += ch;
       if (ch === quote && clean[i - 1] !== '\\') quote = null;
       continue;
     }
     if (ch === '"' || ch === "'") {
       quote = ch;
-      buffer += ch;
       continue;
     }
     if (ch === '{') {
-      const header = buffer.trim();
+      const header = clean.slice(chunkStart, i).trim();
       if (/^@media\b/i.test(header)) {
         onMediaHeader(header);
       }
       stack.push(header);
-      buffer = '';
+      chunkStart = i + 1;
     } else if (ch === '}') {
-      const body = buffer.trim();
+      const body = clean.slice(chunkStart, i).trim();
       if (body && body.includes(':')) {
         onRule([...stack], body);
       }
       stack.pop();
-      buffer = '';
-    } else {
-      buffer += ch;
+      chunkStart = i + 1;
     }
   }
 }
 
 function extractBalancedColorTokens(text: string): string[] {
+  const target = text.length > 2000 ? text.slice(0, 2000) : text;
   const found: string[] = [];
   // 1. Hex colors
-  const hexMatches = text.match(/#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3})\b/g);
+  const hexMatches = target.match(/#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3})\b/g);
   if (hexMatches) {
     found.push(...hexMatches);
   }
@@ -165,17 +170,17 @@ function extractBalancedColorTokens(text: string): string[] {
   // 2. Functional colors: rgb(...), rgba(...), hsl(...), hsla(...), oklch(...)
   const fnRe = /\b(rgba?|hsla?|oklch)\(/gi;
   let match: RegExpExecArray | null;
-  while ((match = fnRe.exec(text)) !== null) {
+  while ((match = fnRe.exec(target)) !== null) {
     const start = match.index;
     let cursor = start + match[0].length;
     let depth = 1;
-    while (cursor < text.length && depth > 0) {
-      if (text[cursor] === '(') depth += 1;
-      else if (text[cursor] === ')') depth -= 1;
+    while (cursor < target.length && depth > 0) {
+      if (target[cursor] === '(') depth += 1;
+      else if (target[cursor] === ')') depth -= 1;
       cursor += 1;
     }
     if (depth === 0) {
-      found.push(text.slice(start, cursor));
+      found.push(target.slice(start, cursor));
     }
   }
   return found;
@@ -221,6 +226,20 @@ function trimDigestToLimit(digest: HtmlTechnicalDigest, maxChars = 30000): HtmlT
     clone.box_shadow = clone.box_shadow.slice(0, clone.box_shadow.length - 2);
   }
 
+  // Final safety pass in case long variable values still exceed maxChars
+  while (size() > maxChars && clone.clases_utilitarias.length > 0) {
+    clone.clases_utilitarias.pop();
+  }
+  while (size() > maxChars && clone.variables_css.length > 10) {
+    clone.variables_css.pop();
+  }
+  while (size() > maxChars && clone.textos_de_interfaz.length > 0) {
+    clone.textos_de_interfaz.pop();
+  }
+  while (size() > maxChars && clone.font_family.length > 5) {
+    clone.font_family.pop();
+  }
+
   return clone;
 }
 
@@ -229,7 +248,7 @@ export function buildHtmlTechnicalDigest(
   fileName: string,
   parseHtml?: (html: string) => Document
 ): HtmlTechnicalDigest {
-  const cleanedHtml = stripEmbeddedBase64DataUris(rawHtml);
+  const cleanedHtml = preprocessHtmlForDigest(rawHtml);
   const parse =
     parseHtml ??
     ((html: string) => new DOMParser().parseFromString(html, 'text/html'));
@@ -252,7 +271,8 @@ export function buildHtmlTechnicalDigest(
       bestSrcdoc.length > 1200 ||
       /<style[\s>]|style=|class=/i.test(bestSrcdoc)
     ) {
-      targetDoc = parse(bestSrcdoc);
+      const cleanedSrcdoc = preprocessHtmlForDigest(bestSrcdoc);
+      targetDoc = parse(cleanedSrcdoc);
       analyzedLabel = `iframe[srcdoc] más grande (${Math.round(bestSrcdoc.length / 1024)} KB aprox., contenedor externo descartado)`;
     }
   }
@@ -303,13 +323,22 @@ export function buildHtmlTechnicalDigest(
     if (!val) return;
 
     if (prop.startsWith('--')) {
-      cssVarDecls.push({ name: propRaw.trim(), value: val, scope });
+      // Skip internal Tailwind utility variables before variable resolution to save work on huge stylesheets
+      if (prop.startsWith('--tw-')) return;
+      const cappedVal = val.length > 400 ? `${val.slice(0, 400)}…` : val;
+      cssVarDecls.push({ name: propRaw.trim(), value: cappedVal, scope });
+      return;
+    }
+
+    if (val.length > 1500 && val.includes('data:')) {
       return;
     }
 
     for (const colorToken of extractBalancedColorTokens(val)) {
       recordColorToken(colorToken);
     }
+
+    if (val.length > 220) return;
 
     if (prop === 'font-family') incrementMap(fontFamilyMap, val);
     else if (prop === 'border-radius') incrementMap(borderRadiusMap, val);
@@ -341,10 +370,10 @@ export function buildHtmlTechnicalDigest(
     );
   }
 
-  // Inline styles & utility classes
+  // Inline styles & utility classes (only inspect elements that have style or class)
   let inlineStyleCount = 0;
-  const allElements = Array.from(targetDoc.querySelectorAll('*'));
-  for (const el of allElements) {
+  const styledElements = Array.from(targetDoc.querySelectorAll('[style], [class]'));
+  for (const el of styledElements) {
     const inlineStyle = el.getAttribute('style');
     if (inlineStyle && inlineStyle.trim()) {
       inlineStyleCount += 1;
@@ -357,7 +386,7 @@ export function buildHtmlTechnicalDigest(
     if (classAttr && classAttr.trim()) {
       const tokens = classAttr.trim().split(/\s+/);
       for (const tok of tokens) {
-        if (!tok) continue;
+        if (!tok || tok.length > 140) continue;
         // Arbitrary value colors like bg-[#2848F0], text-[oklch(...)], border-[rgb(...)]
         const arbMatch = /\[([^\]]+)\]/.exec(tok);
         if (arbMatch) {

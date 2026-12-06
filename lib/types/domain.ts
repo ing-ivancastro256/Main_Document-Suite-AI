@@ -31,6 +31,7 @@ export interface AIModelRate {
   inputPerMillionUsd: number;
   outputPerMillionUsd: number;
   notes?: string;
+  enabled?: boolean;
 }
 
 export interface AIProviderConfig {
@@ -111,20 +112,29 @@ export interface DocumentSection {
   documentId: string;
   order: number;
   title: string;
+  translatedTitle?: string;
+  sourceHeading?: string;
   startPage: number;
   endPage: number;
-  level: 1 | 2 | 3;
+  level: 1 | 2 | 3 | 4;
   type: SectionType;
   summary?: string;
   selectedForTranslation: boolean;
   isTranslated: boolean;
   wordCount: number;
+  splitGroupId?: string;
+  splitOriginalStartPage?: number;
+  splitOriginalEndPage?: number;
+  paragraphStart?: number;
+  paragraphEnd?: number;
 }
 
 export interface DocumentAnalysis {
   id: string;
   documentId: string;
   title: string;
+  titleEs?: string;
+  subtitleEs?: string;
   author?: string;
   detectedLanguage: string;
   documentType: string;
@@ -134,6 +144,7 @@ export interface DocumentAnalysis {
   idealClient?: string;
   tableOfContentsText?: string;
   tocSource?: 'original' | 'generado';
+  draftSections?: DocumentSection[];
   analyzedAt: string;
   providerId: ProviderId;
   modelId: string;
@@ -231,7 +242,8 @@ export type ActivityAction =
   | 'project'
   | 'utility'
   | 'backup'
-  | 'config';
+  | 'config'
+  | 'prompt';
 
 export interface ActivityLog {
   id: string;

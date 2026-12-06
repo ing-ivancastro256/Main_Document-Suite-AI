@@ -3,16 +3,19 @@
 import * as React from 'react';
 import { AppShell } from '@/components/layout/AppShell';
 import { useApp } from '@/components/providers/AppProviders';
-import { ActivityView } from '@/components/views/ActivityView';
 import { BrandingView } from '@/components/views/BrandingView';
 import { DashboardView } from '@/components/views/DashboardView';
-import { GlossariesView } from '@/components/views/GlossariesView';
-import { LibraryView } from '@/components/views/LibraryView';
-import { ProjectsView } from '@/components/views/ProjectsView';
+import { ExtractorYtView } from '@/components/views/ExtractorYtView';
+import { FunctionPromptsView } from '@/components/views/FunctionPromptsView';
+import { GuionYtView } from '@/components/views/GuionYtView';
+import { MultifuenteView } from '@/components/views/MultifuenteView';
+import { PromptLibraryView } from '@/components/views/PromptLibraryView';
+import { ReingenieriaView } from '@/components/views/ReingenieriaView';
+import { SearchView } from '@/components/views/SearchView';
 import { SettingsView } from '@/components/views/SettingsView';
+import { TraducirDocumentoView } from '@/components/views/TraducirDocumentoView';
 import { UploadDocumentView } from '@/components/views/UploadDocumentView';
 import { UtilitiesView } from '@/components/views/UtilitiesView';
-import { VersionsView } from '@/components/views/VersionsView';
 import { DocumentWorkspaceView } from '@/components/views/document/DocumentWorkspaceView';
 
 export function SuiteRouter() {
@@ -32,26 +35,41 @@ export function SuiteRouter() {
     if (pathname === '/') {
       return <DashboardView />;
     }
+    if (pathname === '/traducir') {
+      const rawTab = params.get('tab');
+      const initialTab =
+        rawTab === 'biblioteca' || rawTab === 'glosarios'
+          ? rawTab
+          : 'proyectos';
+      const projectId = params.get('projectId') ?? '';
+      const openNew = params.get('new') === '1';
+      return (
+        <TraducirDocumentoView
+          key={`${initialTab}-${projectId}-${openNew ? '1' : '0'}`}
+          initialTab={initialTab}
+          initialProjectId={projectId}
+          initialOpenNewProject={openNew}
+        />
+      );
+    }
     if (pathname === '/proyectos') {
-      return <ProjectsView />;
+      return <TraducirDocumentoView key="proyectos" initialTab="proyectos" />;
     }
     if (pathname === '/biblioteca') {
       const projectId = params.get('projectId') ?? '';
-      return <LibraryView key={projectId} initialProjectId={projectId} />;
-    }
-    if (pathname === '/glosarios') {
-      return <GlossariesView />;
-    }
-    if (pathname === '/versiones') {
-      const documentId = params.get('documentId') ?? '';
-      const sectionId = params.get('sectionId') ?? '';
       return (
-        <VersionsView
-          key={`${documentId}-${sectionId}`}
-          initialDocumentId={documentId}
-          initialSectionId={sectionId}
+        <TraducirDocumentoView
+          key={`biblioteca-${projectId}`}
+          initialTab="biblioteca"
+          initialProjectId={projectId}
         />
       );
+    }
+    if (pathname === '/glosarios') {
+      return <TraducirDocumentoView key="glosarios" initialTab="glosarios" />;
+    }
+    if (pathname === '/reingenieria') {
+      return <ReingenieriaView />;
     }
     if (pathname === '/utilidades') {
       return <UtilitiesView />;
@@ -59,13 +77,34 @@ export function SuiteRouter() {
     if (pathname === '/branding') {
       return <BrandingView />;
     }
+    if (pathname === '/guion-yt') {
+      return <GuionYtView />;
+    }
+    if (pathname === '/extractor-yt') {
+      return <ExtractorYtView />;
+    }
+    if (pathname === '/pdf-multifuente') {
+      return <MultifuenteView />;
+    }
+    if (pathname === '/buscador') {
+      return <SearchView />;
+    }
+    if (pathname === '/biblioteca-prompts') {
+      return <PromptLibraryView />;
+    }
+    if (pathname === '/prompts-activos') {
+      return <FunctionPromptsView />;
+    }
     if (pathname === '/actividad') {
-      return <ActivityView />;
+      return <SettingsView key="actividad" initialTab="actividad" />;
     }
     if (pathname === '/configuracion') {
       const rawTab = params.get('tab');
       const initialTab =
-        rawTab === 'respaldo' || rawTab === 'preferencias' || rawTab === 'errores'
+        rawTab === 'actividad' ||
+        rawTab === 'respaldo' ||
+        rawTab === 'preferencias' ||
+        rawTab === 'errores'
           ? rawTab
           : 'proveedores';
       return <SettingsView key={initialTab} initialTab={initialTab} />;

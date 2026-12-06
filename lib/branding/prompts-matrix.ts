@@ -438,9 +438,20 @@ export function buildBrandingFileSlug(projectName: string): string {
   return clean || 'branding';
 }
 
-export function buildUsagePrompt(projectName: string): string {
-  const fileBase = buildBrandingFileSlug(projectName);
-  return `Usa ${fileBase}.md como única fuente de diseño. Léelo completo y aplica sobre todo las secciones de colores, tipografías, espaciado, componentes, tono y accesibilidad.
+export const BRANDING_USAGE_PROMPT_TEMPLATE = `Usa {{ARCHIVO_MD}} como única fuente de diseño. Léelo completo y aplica sobre todo las secciones de colores, tipografías, espaciado, componentes, tono y accesibilidad.
 No escribas colores, radios ni tamaños sueltos: usa siempre los valores definidos en el archivo y define cada uno una sola vez para reutilizarlo en toda la app. Guarda los colores, radios y tamaños como variables del tema de Tailwind y usa solo esas variables en los componentes.
 Respeta la sección "No hagas". Si falta algún valor, deriva uno coherente con el archivo y no inventes colores nuevos.`;
+
+export function renderUsagePromptFromTemplate(
+  template: string | undefined,
+  projectName: string
+): string {
+  const fileBase = buildBrandingFileSlug(projectName);
+  const fileName = `${fileBase}.md`;
+  const source = template?.trim() ? template : BRANDING_USAGE_PROMPT_TEMPLATE;
+  return source.replace(/\{\{ARCHIVO_MD\}\}/g, fileName);
+}
+
+export function buildUsagePrompt(projectName: string): string {
+  return renderUsagePromptFromTemplate(BRANDING_USAGE_PROMPT_TEMPLATE, projectName);
 }

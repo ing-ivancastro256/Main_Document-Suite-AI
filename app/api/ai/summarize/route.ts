@@ -1,6 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { invokeWithRateLimitRetry } from '@/lib/ai/server-providers';
-import { buildSectionSummaryPrompt } from '@/lib/prompts/translation-prompts';
+import {
+  buildSectionSummaryPrompt,
+  renderSectionSummaryPromptTemplate,
+} from '@/lib/prompts/translation-prompts';
 import type { ProviderId } from '@/lib/types/domain';
 
 export async function POST(req: NextRequest) {
@@ -11,6 +14,7 @@ export async function POST(req: NextRequest) {
       apiKey?: string;
       sectionTitle?: string;
       sectionText?: string;
+      customPromptTemplate?: string;
     };
 
     if (!body.providerId || !body.modelId || !body.sectionTitle || !body.sectionText) {
@@ -20,10 +24,15 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const prompt = buildSectionSummaryPrompt({
-      sectionTitle: body.sectionTitle,
-      sectionText: body.sectionText,
-    });
+    const prompt = body.customPromptTemplate?.trim()
+      ? renderSectionSummaryPromptTemplate(body.customPromptTemplate, {
+          sectionTitle: body.sectionTitle,
+          sectionText: body.sectionText,
+        })
+      : buildSectionSummaryPrompt({
+          sectionTitle: body.sectionTitle,
+          sectionText: body.sectionText,
+        });
 
     const response = await invokeWithRateLimitRetry({
       providerId: body.providerId,

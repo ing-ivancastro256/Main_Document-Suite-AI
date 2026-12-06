@@ -37,7 +37,13 @@ const statusMeta: Record<DocumentStatus, { label: string; tone: StatusTone }> = 
   error: { label: 'Con error', tone: 'error' },
 };
 
-export function LibraryView({ initialProjectId = '' }: { initialProjectId?: string }) {
+export function LibraryView({
+  initialProjectId = '',
+  embedded = false,
+}: {
+  initialProjectId?: string;
+  embedded?: boolean;
+}) {
   const { notify } = useApp();
   const initialSnap = React.useMemo(() => getCachedSnapshot(), []);
   const hasCache = Boolean(initialSnap.documents && initialSnap.projects);
@@ -138,19 +144,38 @@ export function LibraryView({ initialProjectId = '' }: { initialProjectId?: stri
 
   return (
     <div>
-      <PageHeader
-        title="Biblioteca"
-        subtitle="Todos tus documentos subidos para análisis, traducción y exportación."
-        breadcrumbs={[{ label: 'Inicio', href: '/' }, { label: 'Biblioteca' }]}
-        actions={
+      {embedded ? (
+        <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+          <div>
+            <h2 className="text-base font-medium text-[var(--text)]">
+              Biblioteca de documentos
+            </h2>
+            <p className="text-xs text-[var(--text-muted)] mt-0.5">
+              Todos tus documentos subidos para análisis, traducción y exportación.
+            </p>
+          </div>
           <AppLink href="/documentos/subir">
-            <Button variant="primary">
+            <Button variant="primary" size="sm">
               <FilePlus2 className="w-4 h-4" />
               <span>Subir documento</span>
             </Button>
           </AppLink>
-        }
-      />
+        </div>
+      ) : (
+        <PageHeader
+          title="Biblioteca"
+          subtitle="Todos tus documentos subidos para análisis, traducción y exportación."
+          breadcrumbs={[{ label: 'Inicio', href: '/' }, { label: 'Biblioteca' }]}
+          actions={
+            <AppLink href="/documentos/subir">
+              <Button variant="primary">
+                <FilePlus2 className="w-4 h-4" />
+                <span>Subir documento</span>
+              </Button>
+            </AppLink>
+          }
+        />
+      )}
 
       <div className="flex flex-col sm:flex-row gap-3 mb-5">
         <div className="relative flex-1">

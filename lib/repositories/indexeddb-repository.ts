@@ -45,7 +45,7 @@ export const DEFAULT_AI_PROVIDERS: AIProviderConfig[] = [
     id: 'gemini',
     name: 'Google Gemini',
     kind: 'text',
-    enabled: true,
+    enabled: false,
     apiKey: '',
     defaultModelId: 'gemini-3.1-flash-lite',
     models: [
@@ -347,6 +347,7 @@ function normalizeProvidersList(list: AIProviderConfig[]): AIProviderConfig[] {
         inputPricePer1M?: number;
         outputPricePer1M?: number;
         notes?: string;
+        enabled?: boolean;
       }>;
     };
 
@@ -367,6 +368,7 @@ function normalizeProvidersList(list: AIProviderConfig[]): AIProviderConfig[] {
               ? m.outputPerMillionUsd
               : Number(m.outputPricePer1M ?? 0),
           notes: m.notes,
+          enabled: typeof m.enabled === 'boolean' ? m.enabled : true,
         };
       })
       .filter((m) => m.id.length > 0);

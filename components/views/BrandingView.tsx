@@ -30,7 +30,7 @@ import { ConfirmModal } from '@/components/ui/ConfirmModal';
 import { EmptyState } from '@/components/ui/EmptyState';
 import { FieldLabel, SelectInput, TextInput } from '@/components/ui/FormControls';
 import { StatusBadge } from '@/components/ui/StatusBadge';
-import { computeWcagContrasts } from '@/lib/branding/colors-wcag';
+import { computeWcagContrastsFromHexList } from '@/lib/branding/colors-wcag';
 import { buildHtmlTechnicalDigest } from '@/lib/branding/html-digest';
 import {
   processImageFileForBranding,
@@ -53,7 +53,6 @@ import {
 } from '@/lib/branding/storage';
 import type {
   BrandingDestination,
-  BrandingExtractionJSON,
   BrandingPreferences,
   BrandingSourceType,
   DominantColor,
@@ -61,8 +60,12 @@ import type {
   SavedBrandingExtraction,
   WcagContrastPair,
 } from '@/lib/branding/types';
+import { flattenReadyModels, resolveProviderModelLabel } from '@/lib/ai/provider-filters';
 import { recordAppError } from '@/lib/errors/error-logger';
+import { resolvePromptForFunction } from '@/lib/prompts-library/function-bindings';
 import { getCachedSnapshot, getRepository } from '@/lib/repositories';
+import { AppLink } from '@/components/ui/AppLink';
+import type { AIProviderConfig, ProviderId } from '@/lib/types/domain';
 import {
   cn,
   formatDateTime,
@@ -74,17 +77,13 @@ import {
 type PipelineStage =
   | 'idle'
   | 'reading'
-  | 'analyzing'
-  | 'contrasts'
   | 'generating'
   | 'done'
   | 'error';
 
 const STAGE_STEPS: Array<{ key: PipelineStage; label: string }> = [
   { key: 'reading', label: 'Leyendo la fuente…' },
-  { key: 'analyzing', label: 'Analizando estilos…' },
-  { key: 'contrasts', label: 'Calculando contrastes…' },
-  { key: 'generating', label: 'Generando el documento…' },
+  { key: 'generating', label: 'Analizando y generando branding.md…' },
   { key: 'done', label: 'Listo' },
 ];
 
@@ -127,38 +126,8 @@ const SOURCE_LABELS: Record<BrandingSourceType, string> = {
   url: 'URL',
 };
 
-const DEFAULT_GEMINI_MODELS = [
-  { id: 'gemini-3.1-flash-lite', label: 'Gemini 3.1 Flash Lite (Por defecto)' },
-  { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash Lite' },
-  { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen (Flash)' },
-  { id: 'gemini-4-neon', label: 'Gemini 4 Neon (Pro)' },
-];
-
-function mergeGeminiModels(
-  savedModels?: Array<{ id: string; label: string }>
-): Array<{ id: string; label: string }> {
-  const result: Array<{ id: string; label: string }> = [];
-  const seen = new Set<string>();
-  for (const def of DEFAULT_GEMINI_MODELS) {
-    const match = savedModels?.find((m) => m.id === def.id);
-    result.push(match ?? def);
-    seen.add(def.id);
-  }
-  for (const m of savedModels ?? []) {
-    if (!seen.has(m.id)) {
-      result.push(m);
-      seen.add(m.id);
-    }
-  }
-  return result;
-}
-
-function getGeminiModelLabel(
-  models: Array<{ id: string; label: string }>,
-  modelId?: string
-): string {
-  if (!modelId) return '';
-  return models.find((m) => m.id === modelId)?.label ?? modelId;
+function encodeReadySelection(providerId: ProviderId, modelId: string): string {
+  return `${providerId}::${modelId}`;
 }
 
 function fileToBase64(file: File): Promise<string> {
@@ -201,6 +170,31 @@ function validateFileForSource(file: File, sourceType: BrandingSourceType): void
   }
 }
 
+function unwrapOuterMarkdownCodeBlock(raw: string): string {
+  const lines = raw.split('\n');
+  const startIdx = lines.findIndex((l) => /^```(?:markdown|md)\s*$/i.test(l.trim()));
+  if (startIdx === -1 || startIdx > 6) return raw.trim();
+
+  let depth = 1;
+  let endIdx = -1;
+  for (let i = startIdx + 1; i < lines.length; i += 1) {
+    const t = lines[i].trim();
+    if (/^```[a-z0-9_-]+/i.test(t)) {
+      depth += 1;
+    } else if (t === '```') {
+      depth -= 1;
+      if (depth === 0) {
+        endIdx = i;
+        break;
+      }
+    }
+  }
+  if (endIdx > startIdx) {
+    return lines.slice(startIdx + 1, endIdx).join('\n').trim();
+  }
+  return lines.slice(startIdx + 1).join('\n').trim();
+}
+
 function validateMarkdownJsonBlocks(markdown: string): {
   hasJsonBlock: boolean;
   valid: boolean;
@@ -241,10 +235,10 @@ function formatErrorForUser(raw: string): string {
     return 'Sin conexión o el servidor local no respondió. Verifica tu conexión a internet e inténtalo de nuevo.';
   }
   if (lower.includes('429') || lower.includes('quota') || lower.includes('resource_exhausted')) {
-    return 'Se alcanzó el límite de uso o cuota del modelo de Gemini. El servidor intentó cambiar automáticamente al modelo de respaldo; espera unos segundos y vuelve a intentarlo.';
+    return 'Se alcanzó el límite de uso o cuota del modelo de IA. Espera unos segundos y vuelve a intentarlo.';
   }
   if (lower.includes('llave api') || lower.includes('api key') || lower.includes('401') || lower.includes('403')) {
-    return 'Clave de API no disponible o rechazada. Revisa la configuración de Gemini en el apartado Configuración > Proveedores de IA.';
+    return 'Clave de API no disponible o rechazada. Revisa la configuración del proveedor en el apartado Configuración > Proveedores de IA.';
   }
   return raw;
 }
@@ -306,7 +300,11 @@ function renderInlineMarkdown(text: string): React.ReactNode[] {
   return nodes;
 }
 
-function SimpleMarkdownView({ markdown }: { markdown: string }) {
+const SimpleMarkdownView = React.memo(function SimpleMarkdownView({
+  markdown,
+}: {
+  markdown: string;
+}) {
   const lines = markdown.replace(/\r\n/g, '\n').split('\n');
   const elements: React.ReactNode[] = [];
   let i = 0;
@@ -509,27 +507,43 @@ function SimpleMarkdownView({ markdown }: { markdown: string }) {
   }
 
   return <div className="space-y-0.5">{elements}</div>;
-}
+});
 
 export function BrandingView() {
-  const { notify, geminiEnvConfigured, navigate } = useApp();
+  const { notify, navigate } = useApp();
   const initialSnap = React.useMemo(() => getCachedSnapshot(), []);
 
-  // Gemini config from app repository
-  const initialGemini = React.useMemo(
-    () => initialSnap.providers?.find((p) => p.id === 'gemini'),
-    [initialSnap]
+  const [providers, setProviders] = React.useState<AIProviderConfig[]>(
+    () => initialSnap.providers ?? []
   );
+  const readyModels = React.useMemo(
+    () => flattenReadyModels(providers),
+    [providers]
+  );
+  const [selectedChoiceKey, setSelectedChoiceKey] = React.useState<string>('');
 
-  const [geminiModels, setGeminiModels] = React.useState(() =>
-    mergeGeminiModels(initialGemini?.models)
-  );
-  const [selectedModelId, setSelectedModelId] = React.useState(
-    initialGemini?.defaultModelId || 'gemini-3.1-flash-lite'
-  );
-  const [geminiUserApiKey, setGeminiUserApiKey] = React.useState(
-    initialGemini?.apiKey ?? ''
-  );
+  const activeChoice = React.useMemo(() => {
+    if (readyModels.length === 0) return null;
+    if (selectedChoiceKey) {
+      const match = readyModels.find(
+        (item) =>
+          encodeReadySelection(item.provider.id, item.model.id) ===
+          selectedChoiceKey
+      );
+      if (match) return match;
+    }
+    for (const item of readyModels) {
+      if (item.model.id === item.provider.defaultModelId) {
+        return item;
+      }
+    }
+    return readyModels[0];
+  }, [readyModels, selectedChoiceKey]);
+
+  const activeChoiceValue = activeChoice
+    ? encodeReadySelection(activeChoice.provider.id, activeChoice.model.id)
+    : '';
+  const hasReadyModels = readyModels.length > 0;
 
   // Form state
   const [prefs, setPrefs] = React.useState<BrandingPreferences>(
@@ -550,6 +564,7 @@ export function BrandingView() {
   const [storageFullError, setStorageFullError] = React.useState(false);
   const [isDragging, setIsDragging] = React.useState(false);
   const abortControllerRef = React.useRef<AbortController | null>(null);
+  const latestStreamingRef = React.useRef<string>('');
 
   // Active result & saved extractions
   const [savedList, setSavedList] = React.useState<SavedBrandingExtraction[]>([]);
@@ -560,6 +575,11 @@ export function BrandingView() {
   const [truncatedNotice, setTruncatedNotice] = React.useState(false);
   const [viewMode, setViewMode] = React.useState<'texto' | 'renderizado'>('renderizado');
   const [copiedId, setCopiedId] = React.useState<string | null>(null);
+  const [activePromptInfo, setActivePromptInfo] = React.useState<{
+    name: string;
+    versionLabel: string;
+    versionNumber: number;
+  } | null>(null);
 
   // Another destination mode
   const [reusingMode, setReusingMode] = React.useState(false);
@@ -575,14 +595,7 @@ export function BrandingView() {
   const fileInputRef = React.useRef<HTMLInputElement | null>(null);
   const importInputRef = React.useRef<HTMLInputElement | null>(null);
 
-  const isRunning =
-    stage === 'reading' ||
-    stage === 'analyzing' ||
-    stage === 'contrasts' ||
-    stage === 'generating';
-
-  const hasApiKeyAvailable =
-    geminiEnvConfigured || geminiUserApiKey.trim().length > 0;
+  const isRunning = stage === 'reading' || stage === 'generating';
 
   React.useEffect(() => {
     let active = true;
@@ -598,14 +611,9 @@ export function BrandingView() {
 
     getRepository()
       .listProviders()
-      .then((providers) => {
+      .then((loadedProviders) => {
         if (!active) return;
-        const gem = providers.find((p) => p.id === 'gemini');
-        if (gem) {
-          setGeminiModels(mergeGeminiModels(gem.models));
-          if (gem.defaultModelId) setSelectedModelId(gem.defaultModelId);
-          setGeminiUserApiKey(gem.apiKey ?? '');
-        }
+        setProviders(loadedProviders);
       })
       .catch(() => {});
 
@@ -613,6 +621,17 @@ export function BrandingView() {
       .then((rows) => {
         if (!active) return;
         setSavedList(rows);
+      })
+      .catch(() => {});
+
+    resolvePromptForFunction('branding-extractor')
+      .then((resolved) => {
+        if (!active || !resolved) return;
+        setActivePromptInfo({
+          name: resolved.prompt.name,
+          versionLabel: resolved.versionLabel,
+          versionNumber: resolved.versionNumber,
+        });
       })
       .catch(() => {});
 
@@ -682,11 +701,18 @@ export function BrandingView() {
     }
   };
 
-  const runStep2Stream = async (params: {
+  const runUnifiedBrandingStream = async (params: {
     record: SavedBrandingExtraction;
     targetDestinations: BrandingDestination[];
+    imageBase64?: string;
+    imageMimeType?: string;
+    dominantColors?: DominantColor[];
+    url?: string;
+    previousMarkdown?: string;
     partialMarkdown?: string;
+    overrideProviderId?: ProviderId;
     overrideModelId?: string;
+    overrideApiKey?: string;
     signal: AbortSignal;
   }): Promise<{
     finalMarkdown: string;
@@ -701,26 +727,82 @@ export function BrandingView() {
     setTruncatedNotice(false);
 
     let accumulated = params.partialMarkdown ?? '';
+    latestStreamingRef.current = accumulated;
     setStreamingMarkdown(accumulated);
 
-    const requestModel = params.overrideModelId || selectedModelId;
+    let lastFlushMs = 0;
+    let flushTimer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleStreamingFlush = (force = false) => {
+      latestStreamingRef.current = accumulated;
+      const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      if (force || now - lastFlushMs >= 150) {
+        if (flushTimer) {
+          clearTimeout(flushTimer);
+          flushTimer = null;
+        }
+        lastFlushMs = now;
+        setStreamingMarkdown(accumulated);
+        return;
+      }
+      if (!flushTimer) {
+        flushTimer = setTimeout(() => {
+          flushTimer = null;
+          lastFlushMs =
+            typeof performance !== 'undefined' ? performance.now() : Date.now();
+          setStreamingMarkdown(latestStreamingRef.current);
+        }, 150);
+      }
+    };
 
-    const response = await fetch('/api/ai/branding/generate', {
+    const requestProviderId =
+      params.overrideProviderId || activeChoice?.provider.id;
+    const requestModel =
+      params.overrideModelId || activeChoice?.model.id || '';
+    const requestProviderObj = requestProviderId
+      ? providers.find((p) => p.id === requestProviderId)
+      : activeChoice?.provider;
+    const requestApiKey =
+      params.overrideApiKey ??
+      requestProviderObj?.apiKey ??
+      activeChoice?.provider.apiKey;
+
+    const resolvedPrompt = await resolvePromptForFunction('branding-extractor').catch(
+      () => undefined
+    );
+    if (resolvedPrompt) {
+      setActivePromptInfo({
+        name: resolvedPrompt.prompt.name,
+        versionLabel: resolvedPrompt.versionLabel,
+        versionNumber: resolvedPrompt.versionNumber,
+      });
+    }
+
+    const response = await fetch('/api/ai/branding/run', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       signal: params.signal,
       body: JSON.stringify({
+        providerId: requestProviderId,
         modelId: requestModel,
-        apiKey: geminiUserApiKey || undefined,
+        apiKey: requestApiKey || undefined,
         projectName: params.record.projectName,
         destinations: params.targetDestinations,
-        extraction: params.record.extraction,
-        contrasts: params.record.contrasts,
+        sourceType: params.record.sourceType,
+        digest: params.record.digest,
+        imageBase64: params.imageBase64,
+        imageMimeType: params.imageMimeType,
+        dominantColors: params.dominantColors,
+        url: params.url,
+        precomputedContrasts: params.record.contrasts,
+        previousMarkdown: params.previousMarkdown,
         partialMarkdown: params.partialMarkdown,
+        customSystemPrompt: resolvedPrompt?.content || undefined,
       }),
     });
 
-    if (!response.ok || !response.body) {
+    const contentType = (response.headers.get('content-type') ?? '').toLowerCase();
+
+    if (!response.ok || !response.body || !contentType.includes('application/x-ndjson')) {
       let errMessage = 'No se pudo generar el documento Markdown.';
       try {
         const errPayload = await parseJsonResponseSafely<{ error?: string }>(response);
@@ -737,77 +819,95 @@ export function BrandingView() {
     const decoder = new TextDecoder();
     let buffer = '';
     let truncated = false;
+    let doneReceived = false;
     let requestedModelId: string | undefined = requestModel;
     let usedModelId: string | undefined = requestModel;
     let fallbackTriggered = false;
     let fallbackReason: string | undefined;
 
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split('\n');
-      buffer = lines.pop() ?? '';
+    const processEventLine = (rawLine: string) => {
+      const trimmed = rawLine.trim();
+      if (!trimmed) return;
 
-      for (const rawLine of lines) {
-        const trimmed = rawLine.trim();
-        if (!trimmed) continue;
-        const evt = JSON.parse(trimmed) as {
-          type?: 'delta' | 'done' | 'error';
-          text?: string;
-          truncated?: boolean;
-          error?: string;
-          requestedModelId?: string;
-          usedModelId?: string;
-          fallbackTriggered?: boolean;
-          fallbackReason?: string;
-        };
-        if (evt.type === 'delta' && evt.text) {
-          accumulated += evt.text;
-          setStreamingMarkdown(accumulated);
-        } else if (evt.type === 'error') {
-          throw new Error(evt.error || 'Error durante la generación en streaming.');
-        } else if (evt.type === 'done') {
-          truncated = Boolean(evt.truncated);
-          if (evt.requestedModelId) requestedModelId = evt.requestedModelId;
-          if (evt.usedModelId) usedModelId = evt.usedModelId;
-          if (evt.fallbackTriggered) fallbackTriggered = true;
-          if (evt.fallbackReason) fallbackReason = evt.fallbackReason;
-        }
-      }
-    }
+      let evt: {
+        type?: 'start' | 'ping' | 'delta' | 'done' | 'error';
+        text?: string;
+        truncated?: boolean;
+        error?: string;
+        requestedModelId?: string;
+        usedModelId?: string;
+        fallbackTriggered?: boolean;
+        fallbackReason?: string;
+      };
 
-    if (buffer.trim()) {
       try {
-        const evt = JSON.parse(buffer.trim()) as {
-          type?: 'delta' | 'done' | 'error';
-          text?: string;
-          truncated?: boolean;
-          error?: string;
-          requestedModelId?: string;
-          usedModelId?: string;
-          fallbackTriggered?: boolean;
-          fallbackReason?: string;
-        };
-        if (evt.type === 'delta' && evt.text) {
-          accumulated += evt.text;
-          setStreamingMarkdown(accumulated);
-        } else if (evt.type === 'done') {
-          truncated = Boolean(evt.truncated);
-          if (evt.requestedModelId) requestedModelId = evt.requestedModelId;
-          if (evt.usedModelId) usedModelId = evt.usedModelId;
-          if (evt.fallbackTriggered) fallbackTriggered = true;
-          if (evt.fallbackReason) fallbackReason = evt.fallbackReason;
-        } else if (evt.type === 'error') {
-          throw new Error(evt.error || 'Error al finalizar la generación.');
-        }
+        evt = JSON.parse(trimmed);
       } catch {
-        // ignore trailing partial chunk
+        if (trimmed.startsWith('<')) {
+          throw new Error(
+            'El servidor devolvió una respuesta HTML inesperada durante la transmisión. Vuelve a intentarlo o usa "Continuar generación".'
+          );
+        }
+        return;
+      }
+
+      if (evt.type === 'start' || evt.type === 'ping') {
+        return;
+      }
+      if (evt.type === 'delta' && evt.text) {
+        accumulated += evt.text;
+        scheduleStreamingFlush(false);
+      } else if (evt.type === 'error') {
+        throw new Error(evt.error || 'Error durante la generación en streaming.');
+      } else if (evt.type === 'done') {
+        doneReceived = true;
+        truncated = Boolean(evt.truncated);
+        if (evt.requestedModelId) requestedModelId = evt.requestedModelId;
+        if (evt.usedModelId) usedModelId = evt.usedModelId;
+        if (evt.fallbackTriggered) fallbackTriggered = true;
+        if (evt.fallbackReason) fallbackReason = evt.fallbackReason;
+      }
+    };
+
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() ?? '';
+
+        for (const rawLine of lines) {
+          processEventLine(rawLine);
+        }
+      }
+
+      if (buffer.trim()) {
+        processEventLine(buffer);
+      }
+    } finally {
+      if (flushTimer) {
+        clearTimeout(flushTimer);
+        flushTimer = null;
+      }
+      scheduleStreamingFlush(true);
+    }
+
+    if (!doneReceived) {
+      if (accumulated.trim().length > 80) {
+        truncated = true;
+      } else {
+        throw new Error(
+          'La conexión se cerró antes de completar el documento. Inténtalo de nuevo.'
+        );
       }
     }
+
+    const cleanMarkdown = unwrapOuterMarkdownCodeBlock(accumulated);
+    setStreamingMarkdown(cleanMarkdown);
 
     return {
-      finalMarkdown: accumulated,
+      finalMarkdown: cleanMarkdown,
       truncated,
       requestedModelId,
       usedModelId,
@@ -821,13 +921,16 @@ export function BrandingView() {
     setTruncatedNotice(false);
     setReusingMode(false);
 
-    if (!hasApiKeyAvailable) {
+    if (!activeChoice) {
       setStage('error');
       setStageError(
-        'Clave de API no disponible. Configura la clave de Gemini en Configuración > Proveedores de IA para ejecutar el extractor.'
+        'No hay proveedores activos y verificados. Verifica la conexión y habilita al menos un proveedor y modelo en Configuración > Proveedores de IA.'
       );
       return;
     }
+
+    const chosenProvider = activeChoice.provider;
+    const chosenModel = activeChoice.model;
 
     if (destinations.length === 0) {
       setStageError('Selecciona al menos un destino para generar el manual de marca.');
@@ -862,8 +965,9 @@ export function BrandingView() {
       dominantColors: DominantColor[];
     } | null = null;
     let originalFileData: SavedBrandingExtraction['originalFile'] = null;
+    let precomputedContrasts: WcagContrastPair[] = [];
 
-    let activeUsedModel = selectedModelId;
+    let activeUsedModel = chosenModel.id;
 
     let currentRecord: SavedBrandingExtraction = {
       id: recordId,
@@ -879,8 +983,10 @@ export function BrandingView() {
       contrasts: [],
       markdowns: {},
       status: 'parcial',
-      requestedModelId: selectedModelId,
-      usedModelId: selectedModelId,
+      requestedProviderId: chosenProvider.id,
+      usedProviderId: chosenProvider.id,
+      requestedModelId: chosenModel.id,
+      usedModelId: chosenModel.id,
     };
 
     try {
@@ -888,18 +994,32 @@ export function BrandingView() {
       setStage('reading');
       if (sourceType === 'html' && selectedFile) {
         validateFileForSource(selectedFile, 'html');
+        await new Promise((resolve) => setTimeout(resolve, 0));
         const htmlText = await selectedFile.text();
         digest = buildHtmlTechnicalDigest(htmlText, selectedFile.name);
+        precomputedContrasts = computeWcagContrastsFromHexList(
+          digest.colores_hex_por_uso.map((c) => c.hex)
+        );
         currentRecord.sourceNotes = digest.analizado;
         currentRecord.digest = digest;
+        currentRecord.contrasts = precomputedContrasts;
         if (saveOriginalFile) {
-          originalFileData = {
-            name: selectedFile.name,
-            mimeType: selectedFile.type || 'text/html',
-            sizeBytes: selectedFile.size,
-            dataBase64: await fileToBase64(selectedFile),
-          };
-          currentRecord.originalFile = originalFileData;
+          if (selectedFile.size > 4 * 1024 * 1024) {
+            notify({
+              tone: 'warning',
+              title: 'Archivo HTML muy pesado para guardar copia bruta',
+              description:
+                'Se guardará el resumen técnico y la extracción sin adjuntar el archivo original (>4 MB) para evitar saturar IndexedDB.',
+            });
+          } else {
+            originalFileData = {
+              name: selectedFile.name,
+              mimeType: selectedFile.type || 'text/html',
+              sizeBytes: selectedFile.size,
+              dataBase64: await fileToBase64(selectedFile),
+            };
+            currentRecord.originalFile = originalFileData;
+          }
         }
       } else if (sourceType === 'imagen' && selectedFile) {
         validateFileForSource(selectedFile, 'imagen');
@@ -909,7 +1029,11 @@ export function BrandingView() {
           mimeType: processed.mimeType,
           dominantColors: processed.dominantColors,
         };
+        precomputedContrasts = computeWcagContrastsFromHexList(
+          processed.dominantColors.map((c) => c.hex)
+        );
         currentRecord.sourceNotes = `Imagen ${processed.width}×${processed.height} px`;
+        currentRecord.contrasts = precomputedContrasts;
         if (saveOriginalFile) {
           originalFileData = {
             name: selectedFile.name,
@@ -932,9 +1056,13 @@ export function BrandingView() {
           mimeType: processed.mimeType,
           dominantColors: processed.dominantColors,
         };
+        precomputedContrasts = computeWcagContrastsFromHexList(
+          processed.dominantColors.map((c) => c.hex)
+        );
         currentRecord.sourceNotes = isPdf
           ? `Página 1 de PDF (${processed.width}×${processed.height} px)`
           : `Portada imagen (${processed.width}×${processed.height} px)`;
+        currentRecord.contrasts = precomputedContrasts;
         if (saveOriginalFile) {
           originalFileData = {
             name: selectedFile.name,
@@ -950,109 +1078,44 @@ export function BrandingView() {
 
       if (controller.signal.aborted) return;
 
-      // Stage 2: Analizando estilos... (Step 1)
-      setStage('analyzing');
-      const extractRes = await fetch('/api/ai/branding/extract', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        signal: controller.signal,
-        body: JSON.stringify({
-          modelId: selectedModelId,
-          apiKey: geminiUserApiKey || undefined,
-          sourceType,
-          digest,
-          imageBase64: imagePayload?.base64,
-          imageMimeType: imagePayload?.mimeType,
-          dominantColors: imagePayload?.dominantColors,
-          url: sourceType === 'url' ? urlInput.trim() : undefined,
-        }),
-      });
-
-      const extractJson = await parseJsonResponseSafely<{
-        extraction?: BrandingExtractionJSON;
-        error?: string;
-        requestedModelId?: string;
-        usedModelId?: string;
-        fallbackTriggered?: boolean;
-        fallbackReason?: string;
-      }>(extractRes);
-
-      if (!extractRes.ok || !extractJson.extraction) {
-        throw Object.assign(
-          new Error(extractJson.error || 'No se pudo completar la extracción de estilos.'),
-          { httpStatus: extractRes.status }
-        );
-      }
-
-      const step1RequestedModel = extractJson.requestedModelId || selectedModelId;
-      const step1UsedModel = extractJson.usedModelId || selectedModelId;
-      const step1Fallback = Boolean(extractJson.fallbackTriggered);
-      const step1FallbackReason = extractJson.fallbackReason;
-      activeUsedModel = step1UsedModel;
-
-      if (step1Fallback) {
-        notify({
-          tone: 'warning',
-          title: `Extracción continuada con ${getGeminiModelLabel(geminiModels, step1UsedModel)}`,
-          description:
-            step1FallbackReason ||
-            'El modelo elegido falló o estuvo saturado en el paso 1.',
-        });
-      }
-
-      currentRecord = {
-        ...currentRecord,
-        extraction: extractJson.extraction,
-        requestedModelId: step1RequestedModel,
-        usedModelId: step1UsedModel,
-        fallbackTriggered: step1Fallback,
-        fallbackReason: step1FallbackReason,
-        updatedAt: new Date().toISOString(),
-      };
-
-      // Stage 3: Calculando contrastes...
-      setStage('contrasts');
-      const contrasts = computeWcagContrasts(extractJson.extraction);
-      currentRecord = {
-        ...currentRecord,
-        contrasts,
-        status: 'parcial',
-        updatedAt: new Date().toISOString(),
-      };
-
-      // Save after Step 1 so it's never lost even if Step 2 fails (§8)
+      // Save source digest / metadata before AI call so it's never lost
       await persistRecordSafely(currentRecord);
       setActiveExtraction(currentRecord);
 
-      if (controller.signal.aborted) return;
-
-      // Stage 4: Generando el documento... (Step 2 streaming)
+      // Stage 2: Analizando y generando branding.md con el prompt unificado
       setStage('generating');
       const destKey = destinations.join(' + ');
-      const step2Result = await runStep2Stream({
+      const runResult = await runUnifiedBrandingStream({
         record: currentRecord,
         targetDestinations: destinations,
-        overrideModelId: step1UsedModel,
+        imageBase64: imagePayload?.base64,
+        imageMimeType: imagePayload?.mimeType,
+        dominantColors: imagePayload?.dominantColors,
+        url: sourceType === 'url' ? urlInput.trim() : undefined,
+        overrideProviderId: chosenProvider.id,
+        overrideModelId: chosenModel.id,
+        overrideApiKey: chosenProvider.apiKey || undefined,
         signal: controller.signal,
       });
 
-      const finalUsedModel = step2Result.usedModelId || step1UsedModel;
-      const finalFallback = step1Fallback || Boolean(step2Result.fallbackTriggered);
-      const finalFallbackReason =
-        step2Result.fallbackReason || step1FallbackReason;
+      const finalUsedModel = runResult.usedModelId || chosenModel.id;
+      const finalFallback = Boolean(runResult.fallbackTriggered);
+      const finalFallbackReason = runResult.fallbackReason;
       activeUsedModel = finalUsedModel;
 
       const updatedRecord: SavedBrandingExtraction = {
         ...currentRecord,
         markdowns: {
           ...currentRecord.markdowns,
-          [destKey]: step2Result.finalMarkdown,
+          [destKey]: runResult.finalMarkdown,
         },
-        status: step2Result.truncated ? 'parcial' : 'ok',
-        error: step2Result.truncated
+        status: runResult.truncated ? 'parcial' : 'ok',
+        error: runResult.truncated
           ? 'La respuesta se cortó por límite de longitud.'
           : undefined,
-        requestedModelId: step1RequestedModel,
+        requestedProviderId: chosenProvider.id,
+        usedProviderId: chosenProvider.id,
+        requestedModelId: runResult.requestedModelId || chosenModel.id,
         usedModelId: finalUsedModel,
         fallbackTriggered: finalFallback,
         fallbackReason: finalFallbackReason,
@@ -1062,21 +1125,21 @@ export function BrandingView() {
       await persistRecordSafely(updatedRecord);
       setActiveExtraction(updatedRecord);
       setActiveDestinationKey(destKey);
-      setTruncatedNotice(step2Result.truncated);
+      setTruncatedNotice(runResult.truncated);
       setStage('done');
 
       notify({
-        tone: step2Result.truncated
+        tone: runResult.truncated
           ? 'warning'
           : finalFallback
             ? 'warning'
             : 'success',
-        title: step2Result.truncated
+        title: runResult.truncated
           ? 'Generación parcial completada'
           : finalFallback
-            ? `Branding extraído con ${getGeminiModelLabel(geminiModels, finalUsedModel)}`
+            ? `Branding extraído con ${resolveProviderModelLabel(providers, chosenProvider.id, finalUsedModel)}`
             : 'Branding extraído',
-        description: step2Result.truncated
+        description: runResult.truncated
           ? 'Puedes pulsar "Continuar generación" para completar el documento.'
           : finalFallback
             ? finalFallbackReason || `Documento listo para ${destKey}.`
@@ -1100,7 +1163,7 @@ export function BrandingView() {
         module: 'Extractor de branding',
         action: `Extraer branding (${SOURCE_LABELS[sourceType]})`,
         error: err,
-        requestedModelId: selectedModelId,
+        requestedModelId: chosenModel.id,
         usedModelId: activeUsedModel,
         httpStatus,
       });
@@ -1109,13 +1172,24 @@ export function BrandingView() {
       setStage('error');
       setStageError(messageWithCode);
 
-      if (currentRecord.extraction) {
+      const destKey = destinations.join(' + ');
+      const partialMd = unwrapOuterMarkdownCodeBlock(latestStreamingRef.current);
+      const hasPartialMd = partialMd.length > 80;
+      if (hasPartialMd || currentRecord.digest) {
         const failedRecord: SavedBrandingExtraction = {
           ...currentRecord,
-          status: 'error',
+          markdowns: hasPartialMd
+            ? { ...currentRecord.markdowns, [destKey]: partialMd }
+            : currentRecord.markdowns,
+          status: 'parcial',
           error: messageWithCode,
           updatedAt: new Date().toISOString(),
         };
+        if (hasPartialMd) {
+          setActiveDestinationKey(destKey);
+          setStreamingMarkdown(partialMd);
+          setTruncatedNotice(true);
+        }
         try {
           await persistRecordSafely(failedRecord);
           setActiveExtraction(failedRecord);
@@ -1132,11 +1206,30 @@ export function BrandingView() {
     targetDests: BrandingDestination[],
     partialMarkdown?: string
   ) => {
-    if (!activeExtraction?.extraction) return;
+    if (!activeExtraction) return;
+    const existingKeys = Object.keys(activeExtraction.markdowns);
+    const referenceMarkdown =
+      (activeDestinationKey && activeExtraction.markdowns[activeDestinationKey]) ||
+      (existingKeys[0] ? activeExtraction.markdowns[existingKeys[0]] : '') ||
+      (activeExtraction.extraction
+        ? JSON.stringify(activeExtraction.extraction, null, 2)
+        : '');
+
+    if (!activeExtraction.digest && !referenceMarkdown) return;
+    if (!activeChoice) {
+      setStage('error');
+      setStageError(
+        'No hay proveedores activos y verificados. Verifica y habilita un proveedor en Configuración > Proveedores de IA.'
+      );
+      return;
+    }
     if (targetDests.length === 0) {
       setStageError('Selecciona al menos un destino para generar.');
       return;
     }
+
+    const chosenProvider = activeChoice.provider;
+    const chosenModel = activeChoice.model;
 
     setStageError(null);
     const controller = new AbortController();
@@ -1145,31 +1238,37 @@ export function BrandingView() {
     try {
       setStage('generating');
       const destKey = targetDests.join(' + ');
-      const step2Result = await runStep2Stream({
+      const runResult = await runUnifiedBrandingStream({
         record: activeExtraction,
         targetDestinations: targetDests,
+        previousMarkdown: partialMarkdown ? undefined : referenceMarkdown || undefined,
         partialMarkdown,
+        overrideProviderId: chosenProvider.id,
+        overrideModelId: chosenModel.id,
+        overrideApiKey: chosenProvider.apiKey || undefined,
         signal: controller.signal,
       });
 
-      const finalUsedModel = step2Result.usedModelId || selectedModelId;
+      const finalUsedModel = runResult.usedModelId || chosenModel.id;
       const fallbackTriggered =
         Boolean(activeExtraction.fallbackTriggered) ||
-        Boolean(step2Result.fallbackTriggered);
+        Boolean(runResult.fallbackTriggered);
       const fallbackReason =
-        step2Result.fallbackReason || activeExtraction.fallbackReason;
+        runResult.fallbackReason || activeExtraction.fallbackReason;
 
       const updated: SavedBrandingExtraction = {
         ...activeExtraction,
         markdowns: {
           ...activeExtraction.markdowns,
-          [destKey]: step2Result.finalMarkdown,
+          [destKey]: runResult.finalMarkdown,
         },
-        status: step2Result.truncated ? 'parcial' : 'ok',
-        error: step2Result.truncated
-          ? 'La respuesta se cortó por límite de salida.'
+        status: runResult.truncated ? 'parcial' : 'ok',
+        error: runResult.truncated
+          ? 'La respuesta se cortó por límite de longitud.'
           : undefined,
-        requestedModelId: selectedModelId,
+        requestedProviderId: chosenProvider.id,
+        usedProviderId: chosenProvider.id,
+        requestedModelId: chosenModel.id,
         usedModelId: finalUsedModel,
         fallbackTriggered,
         fallbackReason,
@@ -1179,15 +1278,15 @@ export function BrandingView() {
       await persistRecordSafely(updated);
       setActiveExtraction(updated);
       setActiveDestinationKey(destKey);
-      setTruncatedNotice(step2Result.truncated);
+      setTruncatedNotice(runResult.truncated);
       setReusingMode(false);
       setStage('done');
 
-      if (step2Result.fallbackTriggered) {
+      if (runResult.fallbackTriggered) {
         notify({
           tone: 'warning',
-          title: `Destino generado con ${getGeminiModelLabel(geminiModels, finalUsedModel)}`,
-          description: step2Result.fallbackReason,
+          title: `Destino generado con ${resolveProviderModelLabel(providers, chosenProvider.id, finalUsedModel)}`,
+          description: runResult.fallbackReason,
         });
       }
     } catch (err) {
@@ -1203,7 +1302,7 @@ export function BrandingView() {
         module: 'Extractor de branding',
         action: 'Generar branding para otro destino',
         error: err,
-        requestedModelId: selectedModelId,
+        requestedModelId: chosenModel.id,
         httpStatus,
       });
       setStage('error');
@@ -1281,8 +1380,7 @@ export function BrandingView() {
   };
 
   const handleOpenSaved = (item: SavedBrandingExtraction) => {
-    setStageError(null);
-    setTruncatedNotice(false);
+    setStageError(item.status === 'error' && item.error ? item.error : null);
     setReusingMode(false);
     setActiveExtraction(item);
     setProjectName(item.projectName);
@@ -1290,6 +1388,7 @@ export function BrandingView() {
     const firstKey = keys[0] ?? '';
     setActiveDestinationKey(firstKey);
     setStreamingMarkdown(firstKey ? item.markdowns[firstKey] : '');
+    setTruncatedNotice(item.status === 'parcial' && keys.length > 0);
     setStage(keys.length > 0 ? 'done' : 'idle');
   };
 
@@ -1386,29 +1485,32 @@ export function BrandingView() {
         actions={
           <div className="flex items-center gap-2">
             <span className="text-xs text-[var(--text-muted)] hidden sm:inline">
-              Modelo Gemini:
+              Modelo de IA:
             </span>
             <SelectInput
-              aria-label="Modelo Gemini para Extractor de branding"
-              value={selectedModelId}
-              onChange={(e) => setSelectedModelId(e.target.value)}
-              disabled={isRunning}
-              className="h-9 w-56 text-xs"
+              aria-label="Modelo de IA para Extractor de branding"
+              value={activeChoiceValue}
+              onChange={(e) => setSelectedChoiceKey(e.target.value)}
+              disabled={isRunning || !hasReadyModels}
+              className="h-9 w-64 text-xs"
             >
-              {geminiModels.map((m) => (
-                <option key={m.id} value={m.id}>
-                  {m.label}
-                </option>
-              ))}
+              {readyModels.map(({ provider, model }) => {
+                const optVal = encodeReadySelection(provider.id, model.id);
+                return (
+                  <option key={optVal} value={optVal}>
+                    {provider.name} — {model.label}
+                  </option>
+                );
+              })}
             </SelectInput>
           </div>
         }
       />
 
-      {!hasApiKeyAvailable && (
+      {!hasReadyModels && (
         <AlertBanner
           tone="warning"
-          title="Clave de API de Gemini no disponible"
+          title="No hay proveedores ni modelos activos y verificados"
           action={
             <Button
               size="sm"
@@ -1419,8 +1521,9 @@ export function BrandingView() {
             </Button>
           }
         >
-          Configura la llave de Google Gemini en Configuración &gt; Proveedores de IA (o en la
-          variable de entorno del servidor) para ejecutar las extracciones.
+          Para ejecutar el extractor de branding, ve a Configuración &gt; Proveedores de IA,
+          verifica la conexión con &laquo;Probar conexión&raquo; y activa al menos un proveedor
+          y un modelo.
         </AlertBanner>
       )}
 
@@ -1661,23 +1764,40 @@ export function BrandingView() {
             {/* Modelo disponible al momento de generar */}
             <div>
               <FieldLabel htmlFor="branding-form-model">
-                Modelo disponible (Google Gemini)
+                Modelo disponible
               </FieldLabel>
               <SelectInput
                 id="branding-form-model"
-                value={selectedModelId}
-                onChange={(e) => setSelectedModelId(e.target.value)}
-                disabled={isRunning}
+                value={activeChoiceValue}
+                onChange={(e) => setSelectedChoiceKey(e.target.value)}
+                disabled={isRunning || !hasReadyModels}
               >
-                {geminiModels.map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.label} ({m.id})
-                  </option>
-                ))}
+                {readyModels.map(({ provider, model }) => {
+                  const optVal = encodeReadySelection(provider.id, model.id);
+                  return (
+                    <option key={optVal} value={optVal}>
+                      {provider.name} — {model.label} ({model.id})
+                    </option>
+                  );
+                })}
               </SelectInput>
               <p className="mt-1 text-[11px] text-[var(--text-muted)]">
-                Si un modelo está saturado o alcanza su límite temporal, el sistema cambia automáticamente a otro disponible.
+                {hasReadyModels
+                  ? 'Solo aparecen proveedores activos con conexión verificada y modelos habilitados.'
+                  : 'No hay modelos activos y verificados. Activa y verifica un proveedor en Configuración.'}
               </p>
+              {activePromptInfo && (
+                <p className="mt-1.5 text-[11px] text-[var(--text-muted)] tabular-nums">
+                  Prompt en uso: <span className="text-[var(--text)]">{activePromptInfo.name}</span> ·{' '}
+                  {activePromptInfo.versionLabel} (#{activePromptInfo.versionNumber}) ·{' '}
+                  <AppLink
+                    href="/prompts-activos"
+                    className="text-[var(--primary)] hover:underline"
+                  >
+                    Cambiar versión
+                  </AppLink>
+                </p>
+              )}
             </div>
 
             {/* Acciones */}
@@ -1685,7 +1805,7 @@ export function BrandingView() {
               <Button
                 variant="brand"
                 onClick={handleGenerate}
-                disabled={isRunning}
+                disabled={isRunning || !hasReadyModels}
                 loading={isRunning}
                 className="flex-1"
               >
@@ -1729,11 +1849,11 @@ export function BrandingView() {
                     }}
                   />
                 </div>
-                <div className="grid grid-cols-5 gap-1">
+                <div className="grid grid-cols-3 gap-2">
                   {STAGE_STEPS.map((st, idx) => {
                     const reached = stage !== 'error' && idx <= stageOrderIndex;
                     return (
-                      <div key={st.key} className="flex items-center gap-1 min-w-0">
+                      <div key={st.key} className="flex items-center gap-1.5 min-w-0">
                         <span
                           className={cn(
                             'w-2 h-2 rounded-full shrink-0',
@@ -1742,7 +1862,7 @@ export function BrandingView() {
                         />
                         <span
                           className={cn(
-                            'text-[10px] truncate',
+                            'text-[11px] truncate',
                             reached
                               ? 'text-[var(--text)] font-medium'
                               : 'text-[var(--text-muted)]'
@@ -1778,7 +1898,11 @@ export function BrandingView() {
                         {' · '}
                         Generado con{' '}
                         <strong className="text-[var(--text)] font-medium">
-                          {getGeminiModelLabel(geminiModels, activeExtraction.usedModelId)}
+                          {resolveProviderModelLabel(
+                            providers,
+                            activeExtraction.usedProviderId,
+                            activeExtraction.usedModelId
+                          )}
                         </strong>
                       </>
                     )}
@@ -1853,7 +1977,9 @@ export function BrandingView() {
                   <span>Descargar .md</span>
                 </Button>
 
-                {activeExtraction?.extraction && (
+                {(activeExtraction?.extraction ||
+                  activeExtraction?.digest ||
+                  activeDestKeys.length > 0) && (
                   <Button
                     size="sm"
                     variant="secondary"
@@ -1883,14 +2009,20 @@ export function BrandingView() {
               {activeExtraction?.fallbackTriggered && (
                 <AlertBanner
                   tone="info"
-                  title={`Completado automáticamente con ${getGeminiModelLabel(
-                    geminiModels,
+                  title={`Completado automáticamente con ${resolveProviderModelLabel(
+                    providers,
+                    activeExtraction.usedProviderId,
                     activeExtraction.usedModelId || 'gemini-3.1-flash-lite'
                   )}`}
                 >
                   {activeExtraction.fallbackReason ||
-                    `El modelo solicitado (${getGeminiModelLabel(geminiModels, activeExtraction.requestedModelId)}) presentó saturación o falla temporal y el proceso continuó con ${getGeminiModelLabel(
-                      geminiModels,
+                    `El modelo solicitado (${resolveProviderModelLabel(
+                      providers,
+                      activeExtraction.requestedProviderId,
+                      activeExtraction.requestedModelId
+                    )}) presentó saturación o falla temporal y el proceso continuó con ${resolveProviderModelLabel(
+                      providers,
+                      activeExtraction.usedProviderId,
                       activeExtraction.usedModelId || 'gemini-3.1-flash-lite'
                     )}.`}
                 </AlertBanner>
@@ -1924,7 +2056,10 @@ export function BrandingView() {
               )}
 
               {/* Panel para "Generar para otro destino" sin volver a analizar la fuente */}
-              {reusingMode && activeExtraction?.extraction && (
+              {reusingMode &&
+                (activeExtraction?.extraction ||
+                  activeExtraction?.digest ||
+                  activeDestKeys.length > 0) && (
                 <div className="p-3.5 rounded-[6px] border border-[var(--border)] bg-[var(--surface-secondary)] space-y-3">
                   <div className="flex items-center justify-between gap-2">
                     <p className="text-xs font-medium text-[var(--text)]">
@@ -1957,22 +2092,25 @@ export function BrandingView() {
                     </FieldLabel>
                     <SelectInput
                       id="branding-reuse-model"
-                      value={selectedModelId}
-                      onChange={(e) => setSelectedModelId(e.target.value)}
-                      disabled={isRunning}
+                      value={activeChoiceValue}
+                      onChange={(e) => setSelectedChoiceKey(e.target.value)}
+                      disabled={isRunning || !hasReadyModels}
                     >
-                      {geminiModels.map((m) => (
-                        <option key={m.id} value={m.id}>
-                          {m.label} ({m.id})
-                        </option>
-                      ))}
+                      {readyModels.map(({ provider, model }) => {
+                        const optVal = encodeReadySelection(provider.id, model.id);
+                        return (
+                          <option key={optVal} value={optVal}>
+                            {provider.name} — {model.label} ({model.id})
+                          </option>
+                        );
+                      })}
                     </SelectInput>
                   </div>
                   <div className="flex items-center gap-2">
                     <Button
                       size="sm"
                       variant="brand"
-                      disabled={isRunning || reuseDestinations.length === 0}
+                      disabled={isRunning || !hasReadyModels || reuseDestinations.length === 0}
                       onClick={() =>
                         handleGenerateAnotherDestination(reuseDestinations)
                       }
@@ -2000,7 +2138,7 @@ export function BrandingView() {
                     <Button
                       size="sm"
                       variant="primary"
-                      disabled={isRunning}
+                      disabled={isRunning || !hasReadyModels}
                       onClick={() => {
                         const dests = activeDestinationKey
                           ? (activeDestinationKey
@@ -2029,30 +2167,46 @@ export function BrandingView() {
                 </AlertBanner>
               )}
 
-              {/* Reintentar paso 2 si la extracción del paso 1 quedó guardada pero falló el paso 2 */}
-              {activeExtraction?.extraction && !activeMarkdown && stage !== 'generating' && (
+              {/* Reintentar generación si la lectura/digest quedó guardada pero falló la generación */}
+              {(activeExtraction?.extraction || activeExtraction?.digest) &&
+                !activeMarkdown &&
+                stage !== 'generating' && (
                 <AlertBanner
                   tone="info"
-                  title="Extracción de paso 1 guardada"
+                  title="Análisis base guardado"
                   action={
                     <Button
                       size="sm"
                       variant="primary"
-                      disabled={isRunning}
+                      disabled={isRunning || !hasReadyModels}
                       onClick={() => handleGenerateAnotherDestination(destinations)}
                     >
                       Generar documento ahora
                     </Button>
                   }
                 >
-                  Los datos visuales y contrastes WCAG de esta fuente ya están guardados en
+                  Los datos técnicos y contrastes WCAG de esta fuente ya están guardados en
                   IndexedDB. Genera el Markdown directamente sin volver a leer el archivo.
                 </AlertBanner>
               )}
 
               {/* Contenido del Markdown */}
               {activeMarkdown ? (
-                viewMode === 'texto' ? (
+                stage === 'generating' ? (
+                  <div className="rounded-[6px] border border-[var(--border)] bg-[var(--surface-secondary)] overflow-hidden">
+                    <div className="px-3.5 py-2 border-b border-[var(--border)] flex items-center justify-between gap-2 text-[11px] text-[var(--text-muted)]">
+                      <span>Generando documento en tiempo real…</span>
+                      <span>
+                        {viewMode === 'renderizado'
+                          ? 'La vista renderizada se aplicará automáticamente al finalizar'
+                          : 'Vista de texto en vivo'}
+                      </span>
+                    </div>
+                    <pre className="p-4 text-xs font-mono-code whitespace-pre-wrap break-words max-h-[580px] overflow-y-auto leading-relaxed text-[var(--text)]">
+                      {activeMarkdown}
+                    </pre>
+                  </div>
+                ) : viewMode === 'texto' ? (
                   <pre className="p-4 rounded-[6px] border border-[var(--border)] bg-[var(--surface-secondary)] text-xs font-mono-code whitespace-pre-wrap break-words max-h-[620px] overflow-y-auto leading-relaxed text-[var(--text)]">
                     {activeMarkdown}
                   </pre>

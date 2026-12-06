@@ -1,7 +1,7 @@
 'use client';
 
 import * as React from 'react';
-import { ArrowLeft, FileText, GitCompare } from 'lucide-react';
+import { ArrowLeft, FileText } from 'lucide-react';
 import { PageHeader } from '@/components/layout/PageHeader';
 import { AppLink } from '@/components/ui/AppLink';
 import { Button } from '@/components/ui/Button';
@@ -142,7 +142,7 @@ export function DocumentWorkspaceView({
         title="Documento no encontrado"
         description="El documento solicitado no existe en la base de datos local de este navegador."
         action={
-          <AppLink href="/biblioteca">
+          <AppLink href="/traducir?tab=biblioteca">
             <Button variant="primary">
               <ArrowLeft className="w-4 h-4" />
               <span>Volver a Biblioteca</span>
@@ -166,20 +166,11 @@ export function DocumentWorkspaceView({
         }`}
         breadcrumbs={[
           { label: 'Inicio', href: '/' },
-          { label: 'Biblioteca', href: '/biblioteca' },
+          { label: 'Traducir documento', href: '/traducir' },
+          { label: 'Biblioteca', href: '/traducir?tab=biblioteca' },
           { label: document.title },
         ]}
-        actions={
-          <>
-            <StatusBadge tone={st.tone} label={st.label} />
-            <AppLink href={`/versiones?documentId=${encodeURIComponent(document.id)}`}>
-              <Button size="sm" variant="secondary">
-                <GitCompare className="w-3.5 h-3.5" />
-                <span>Versiones</span>
-              </Button>
-            </AppLink>
-          </>
-        }
+        actions={<StatusBadge tone={st.tone} label={st.label} />}
       />
 
       <div
@@ -226,6 +217,7 @@ export function DocumentWorkspaceView({
       {activeTab === 'traducir' && (
         <TranslateTab
           document={document}
+          analysis={analysis}
           sections={sections}
           providers={providers}
           glossaries={glossaries}
@@ -241,8 +233,11 @@ export function DocumentWorkspaceView({
           document={document}
           analysis={analysis}
           sections={sections}
+          providers={providers}
           activeJob={activeJob}
           blocks={blocks}
+          onUpdated={loadWorkspace}
+          onGoToTranslate={() => setActiveTab('traducir')}
         />
       )}
     </div>

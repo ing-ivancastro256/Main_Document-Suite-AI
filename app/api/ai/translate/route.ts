@@ -1,6 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { invokeWithRateLimitRetry } from '@/lib/ai/server-providers';
-import { buildBlockTranslationPrompt } from '@/lib/prompts/translation-prompts';
+import {
+  buildBlockTranslationPrompt,
+  renderBlockTranslationPromptTemplate,
+} from '@/lib/prompts/translation-prompts';
 import {
   cleanTranslatedBlock,
   cleanTranslatedParagraphFormatting,
@@ -14,9 +17,12 @@ export async function POST(req: NextRequest) {
       modelId?: string;
       apiKey?: string;
       targetLanguage?: string;
+      sectionTitle?: string;
+      sectionLevel?: 1 | 2 | 3 | 4;
       paragraphs?: string[];
       glossaryTerms?: GlossaryTerm[];
       previousBlockTail?: string;
+      customPromptTemplate?: string;
     };
 
     if (
@@ -42,12 +48,23 @@ export async function POST(req: NextRequest) {
 
     // Try up to 3 attempts expecting exact paragraph count
     for (let attempt = 1; attempt <= 3; attempt += 1) {
-      const prompt = buildBlockTranslationPrompt({
-        targetLanguage: body.targetLanguage,
-        paragraphs: body.paragraphs,
-        glossaryTerms: body.glossaryTerms,
-        previousBlockTail: body.previousBlockTail,
-      });
+      const prompt = body.customPromptTemplate?.trim()
+        ? renderBlockTranslationPromptTemplate(body.customPromptTemplate, {
+            targetLanguage: body.targetLanguage,
+            sectionTitle: body.sectionTitle,
+            sectionLevel: body.sectionLevel,
+            paragraphs: body.paragraphs,
+            glossaryTerms: body.glossaryTerms,
+            previousBlockTail: body.previousBlockTail,
+          })
+        : buildBlockTranslationPrompt({
+            targetLanguage: body.targetLanguage,
+            sectionTitle: body.sectionTitle,
+            sectionLevel: body.sectionLevel,
+            paragraphs: body.paragraphs,
+            glossaryTerms: body.glossaryTerms,
+            previousBlockTail: body.previousBlockTail,
+          });
 
       const res = await invokeWithRateLimitRetry({
         providerId: body.providerId,
@@ -84,13 +101,25 @@ export async function POST(req: NextRequest) {
     const fallbackParagraphs: string[] = [];
     for (let i = 0; i < expectedCount; i += 1) {
       const singlePara = body.paragraphs[i];
-      const prompt = buildBlockTranslationPrompt({
-        targetLanguage: body.targetLanguage,
-        paragraphs: [singlePara],
-        glossaryTerms: body.glossaryTerms,
-        previousBlockTail:
-          i === 0 ? body.previousBlockTail : fallbackParagraphs[i - 1]?.slice(-160),
-      });
+      const prompt = body.customPromptTemplate?.trim()
+        ? renderBlockTranslationPromptTemplate(body.customPromptTemplate, {
+            targetLanguage: body.targetLanguage,
+            sectionTitle: body.sectionTitle,
+            sectionLevel: body.sectionLevel,
+            paragraphs: [singlePara],
+            glossaryTerms: body.glossaryTerms,
+            previousBlockTail:
+              i === 0 ? body.previousBlockTail : fallbackParagraphs[i - 1]?.slice(-160),
+          })
+        : buildBlockTranslationPrompt({
+            targetLanguage: body.targetLanguage,
+            sectionTitle: body.sectionTitle,
+            sectionLevel: body.sectionLevel,
+            paragraphs: [singlePara],
+            glossaryTerms: body.glossaryTerms,
+            previousBlockTail:
+              i === 0 ? body.previousBlockTail : fallbackParagraphs[i - 1]?.slice(-160),
+          });
 
       const res = await invokeWithRateLimitRetry({
         providerId: body.providerId,

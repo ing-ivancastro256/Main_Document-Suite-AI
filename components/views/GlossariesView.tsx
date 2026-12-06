@@ -23,7 +23,7 @@ import {
   TARGET_LANGUAGES,
 } from '@/lib/utils';
 
-export function GlossariesView() {
+export function GlossariesView({ embedded = false }: { embedded?: boolean } = {}) {
   const { notify } = useApp();
   const initialSnap = React.useMemo(() => getCachedSnapshot(), []);
   const hasCache = Boolean(
@@ -52,6 +52,7 @@ export function GlossariesView() {
   const [tSource, setTSource] = React.useState('');
   const [tTarget, setTTarget] = React.useState('');
   const [tNotes, setTNotes] = React.useState('');
+  const [termError, setTermError] = React.useState<string | null>(null);
   const [savingTerm, setSavingTerm] = React.useState(false);
 
   // Confirm modals
@@ -120,6 +121,24 @@ export function GlossariesView() {
           (t.notes ?? '').toLowerCase().includes(q)
       );
   }, [terms, selectedGlossary, search]);
+
+  const normalizeTermKey = React.useCallback(
+    (value: string) => value.replace(/\s+/g, ' ').trim().toLowerCase(),
+    []
+  );
+
+  const duplicateTermInSelected = React.useMemo(() => {
+    if (!selectedGlossary) return null;
+    const key = normalizeTermKey(tSource);
+    if (!key) return null;
+    return (
+      terms.find(
+        (t) =>
+          t.glossaryId === selectedGlossary.id &&
+          normalizeTermKey(t.sourceTerm) === key
+      ) ?? null
+    );
+  }, [terms, selectedGlossary, tSource, normalizeTermKey]);
 
   const openCreateGlossary = () => {
     setEditingGlossaryId(null);
@@ -196,9 +215,10 @@ export function GlossariesView() {
   const handleAddTerm = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedGlossary) return;
-    const src = tSource.trim();
-    const tgt = tTarget.trim();
+    const src = tSource.replace(/\s+/g, ' ').trim();
+    const tgt = tTarget.replace(/\s+/g, ' ').trim();
     if (!src || !tgt) {
+      setTermError('Ingresa tanto el término original como su traducción.');
       notify({
         tone: 'error',
         title: 'Ingresa tanto el término original como su traducción.',
@@ -206,9 +226,43 @@ export function GlossariesView() {
       return;
     }
 
+    const srcKey = normalizeTermKey(src);
+    const localDuplicate = terms.find(
+      (t) =>
+        t.glossaryId === selectedGlossary.id &&
+        normalizeTermKey(t.sourceTerm) === srcKey
+    );
+    if (localDuplicate) {
+      const msg = `Ya agregaste este término ("${localDuplicate.sourceTerm}" → "${localDuplicate.targetTerm}").`;
+      setTermError(msg);
+      notify({
+        tone: 'warning',
+        title: 'Ya agregaste este término',
+        description: `El término "${localDuplicate.sourceTerm}" ya existe en este glosario.`,
+      });
+      return;
+    }
+
     setSavingTerm(true);
+    setTermError(null);
     try {
       const repo = getRepository();
+      const persistedTerms = await repo.listGlossaryTerms(selectedGlossary.id);
+      const persistedDuplicate = persistedTerms.find(
+        (t) => normalizeTermKey(t.sourceTerm) === srcKey
+      );
+      if (persistedDuplicate) {
+        const msg = `Ya agregaste este término ("${persistedDuplicate.sourceTerm}" → "${persistedDuplicate.targetTerm}").`;
+        setTermError(msg);
+        notify({
+          tone: 'warning',
+          title: 'Ya agregaste este término',
+          description: `El término "${persistedDuplicate.sourceTerm}" ya existe en este glosario.`,
+        });
+        await reload(selectedGlossary.id);
+        return;
+      }
+
       const now = new Date().toISOString();
       await repo.saveGlossaryTerm({
         id: generateId(),
@@ -222,6 +276,7 @@ export function GlossariesView() {
       setTSource('');
       setTTarget('');
       setTNotes('');
+      setTermError(null);
       await reload(selectedGlossary.id);
       notify({ tone: 'success', title: 'Término agregado al glosario' });
     } catch (err) {
@@ -273,17 +328,34 @@ export function GlossariesView() {
 
   return (
     <div>
-      <PageHeader
-        title="Glosarios"
-        subtitle="Define terminología obligatoria para mantener coherencia en tus traducciones."
-        breadcrumbs={[{ label: 'Inicio', href: '/' }, { label: 'Glosarios' }]}
-        actions={
-          <Button variant="primary" onClick={openCreateGlossary}>
+      {embedded ? (
+        <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+          <div>
+            <h2 className="text-base font-medium text-[var(--text)]">
+              Glosarios de traducción
+            </h2>
+            <p className="text-xs text-[var(--text-muted)] mt-0.5">
+              Define terminología obligatoria para mantener coherencia en tus traducciones.
+            </p>
+          </div>
+          <Button variant="primary" size="sm" onClick={openCreateGlossary}>
             <Plus className="w-4 h-4" />
             <span>Nuevo glosario</span>
           </Button>
-        }
-      />
+        </div>
+      ) : (
+        <PageHeader
+          title="Glosarios"
+          subtitle="Define terminología obligatoria para mantener coherencia en tus traducciones."
+          breadcrumbs={[{ label: 'Inicio', href: '/' }, { label: 'Glosarios' }]}
+          actions={
+            <Button variant="primary" onClick={openCreateGlossary}>
+              <Plus className="w-4 h-4" />
+              <span>Nuevo glosario</span>
+            </Button>
+          }
+        />
+      )}
 
       {glossaryFormOpen && (
         <Card className="mb-6">
@@ -481,49 +553,68 @@ export function GlossariesView() {
                 <CardBody className="space-y-5">
                   <form
                     onSubmit={handleAddTerm}
-                    className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end p-4 rounded-[6px] bg-[var(--surface-secondary)] border border-[var(--border)]"
+                    className="space-y-2.5 p-4 rounded-[6px] bg-[var(--surface-secondary)] border border-[var(--border)]"
                   >
-                    <div className="sm:col-span-4">
-                      <FieldLabel htmlFor="term-src" required>
-                        Término original
-                      </FieldLabel>
-                      <TextInput
-                        id="term-src"
-                        value={tSource}
-                        onChange={(e) => setTSource(e.target.value)}
-                        placeholder="Ej: Eventual consistency"
-                      />
+                    <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
+                      <div className="sm:col-span-4">
+                        <FieldLabel htmlFor="term-src" required>
+                          Término original
+                        </FieldLabel>
+                        <TextInput
+                          id="term-src"
+                          value={tSource}
+                          onChange={(e) => {
+                            setTSource(e.target.value);
+                            if (termError) setTermError(null);
+                          }}
+                          placeholder="Ej: Eventual consistency"
+                        />
+                      </div>
+                      <div className="sm:col-span-4">
+                        <FieldLabel htmlFor="term-tgt" required>
+                          Traducción fija
+                        </FieldLabel>
+                        <TextInput
+                          id="term-tgt"
+                          value={tTarget}
+                          onChange={(e) => {
+                            setTTarget(e.target.value);
+                            if (termError) setTermError(null);
+                          }}
+                          placeholder="Ej: Consistencia eventual"
+                        />
+                      </div>
+                      <div className="sm:col-span-2">
+                        <FieldLabel htmlFor="term-notes">Nota</FieldLabel>
+                        <TextInput
+                          id="term-notes"
+                          value={tNotes}
+                          onChange={(e) => setTNotes(e.target.value)}
+                          placeholder="Opcional"
+                        />
+                      </div>
+                      <div className="sm:col-span-2">
+                        <Button
+                          type="submit"
+                          variant="primary"
+                          className="w-full"
+                          loading={savingTerm}
+                          disabled={Boolean(duplicateTermInSelected)}
+                        >
+                          Agregar
+                        </Button>
+                      </div>
                     </div>
-                    <div className="sm:col-span-4">
-                      <FieldLabel htmlFor="term-tgt" required>
-                        Traducción fija
-                      </FieldLabel>
-                      <TextInput
-                        id="term-tgt"
-                        value={tTarget}
-                        onChange={(e) => setTTarget(e.target.value)}
-                        placeholder="Ej: Consistencia eventual"
-                      />
-                    </div>
-                    <div className="sm:col-span-2">
-                      <FieldLabel htmlFor="term-notes">Nota</FieldLabel>
-                      <TextInput
-                        id="term-notes"
-                        value={tNotes}
-                        onChange={(e) => setTNotes(e.target.value)}
-                        placeholder="Opcional"
-                      />
-                    </div>
-                    <div className="sm:col-span-2">
-                      <Button
-                        type="submit"
-                        variant="primary"
-                        className="w-full"
-                        loading={savingTerm}
+                    {(termError || duplicateTermInSelected) && (
+                      <p
+                        role="alert"
+                        className="text-xs font-medium text-[var(--warning-text)]"
                       >
-                        Agregar
-                      </Button>
-                    </div>
+                        {duplicateTermInSelected
+                          ? `Ya agregaste este término ("${duplicateTermInSelected.sourceTerm}" → "${duplicateTermInSelected.targetTerm}").`
+                          : termError}
+                      </p>
+                    )}
                   </form>
 
                   <div className="relative max-w-sm">

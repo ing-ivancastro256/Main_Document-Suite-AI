@@ -144,7 +144,8 @@ export function UploadDocumentView() {
         subtitle="Admite PDF con texto seleccionable, Word (.docx), ePub (.epub), Markdown (.md) y texto plano (.txt)."
         breadcrumbs={[
           { label: 'Inicio', href: '/' },
-          { label: 'Biblioteca', href: '/biblioteca' },
+          { label: 'Traducir documento', href: '/traducir' },
+          { label: 'Biblioteca', href: '/traducir?tab=biblioteca' },
           { label: 'Subir documento' },
         ]}
       />

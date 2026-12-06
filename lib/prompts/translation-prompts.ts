@@ -1,22 +1,20 @@
 import type { GlossaryTerm } from '@/lib/types/domain';
 
-export function buildAnalysisPrompt(params: {
-  pageCount: number;
-  startText: string;
-  candidatesText: string;
-}): string {
-  return `Eres un experto analizador editorial de libros, manuales y documentos. El documento tiene ${params.pageCount} páginas.
+export const ANALYSIS_PROMPT_TEMPLATE = `Eres un experto analizador editorial de libros, manuales y documentos. El documento tiene {{PAGE_COUNT}} páginas.
+NOMBRE DEL ARCHIVO / DOCUMENTO: {{DOCUMENT_TITLE}}
 Las páginas del texto tienen marcadores ⟦P1⟧, ⟦P2⟧, ... Úsalos como números exactos de página.
 
 INICIO DEL DOCUMENTO (portada, copyright, índice, primeros capítulos):
-${params.startText}
+{{START_TEXT}}
 
 LÍNEAS CANDIDATAS A TÍTULOS (página: texto):
-${params.candidatesText}
+{{CANDIDATES_TEXT}}
 
 Responde EXCLUSIVAMENTE con un JSON válido (sin texto antes ni después, sin bloques markdown):
 {
-  "titulo": "título completo del libro o documento",
+  "titulo": "título completo del libro o documento en su idioma original",
+  "titulo_es": "título completo del libro o documento traducido al español editorial (natural, atractivo y fiel; nunca lo dejes en inglés si el libro está en inglés)",
+  "subtitulo_es": "subtítulo completo traducido al español si existe en la portada, o null",
   "autor": "autor(es) si aparece, o null",
   "idioma": "idioma original detectado en español (ej: Inglés, Francés)",
   "tipo_documento": "ej: Libro técnico, Manual, Guía, Ensayo, Informe",
@@ -25,10 +23,12 @@ Responde EXCLUSIVAMENTE con un JSON válido (sin texto antes ni después, sin bl
   "metodo_mecanismo": "Explica en español el método, mecanismo, sistema o enfoque principal que enseña o propone el libro para lograr resultados (o su estructura didáctica si es una guía).",
   "cliente_ideal": "Describe en español quién es el lector o cliente ideal principal al que va dirigido el libro y otros perfiles secundarios de clientes/lectores que también pueden aprovecharlo.",
   "indice_origen": "original | generado",
-  "indice_texto": "Índice completo del documento en texto plano limpio (una línea por entrada con salto de línea \\n, máximo 45 líneas). Si el libro ya incluye una tabla de contenidos o índice en sus primeras páginas, transcríbelo tal cual de forma limpia y marca indice_origen = 'original'. Si NO trae índice explícito, construye tú un índice completo y ordenado usando las secciones preliminares y capítulos reales del libro (ej. Portada, Descargo de responsabilidades, Prefacio, Introducción, Capítulos principales, Anexos, Conclusión / Despedida) y marca indice_origen = 'generado'.",
+  "indice_texto": "Índice completo del documento en texto plano limpio (una línea por entrada con salto de línea \\n). DEBE tener EXACTAMENTE la misma cantidad de entradas, títulos y orden que el arreglo 'secciones'.",
   "secciones": [
     {
-      "titulo": "título limpio del capítulo o sección estructural",
+      "titulo": "título limpio del capítulo o sección estructural en el idioma original del documento",
+      "titulo_es": "título del capítulo o sección traducido al español claro y natural (para portada usa exactamente 'Portada'; para capítulos usa 'Capítulo N: ...' en español)",
+      "titulo_original": "texto literal exacto del encabezado tal como aparece en el documento (o cadena vacía si inicia al principio de la página sin título explícito)",
       "pagina_inicio": 1,
       "pagina_fin": 1,
       "nivel": 1,
@@ -38,60 +38,176 @@ Responde EXCLUSIVAMENTE con un JSON válido (sin texto antes ni después, sin bl
 }
 
 REGLAS IMPORTANTES:
-1. "secciones" debe corresponder exactamente a los capítulos y partes reales del índice del documento, cubriendo TODAS las páginas desde la 1 hasta la ${params.pageCount} sin huecos.
-2. NUNCA dividas el libro arbitrariamente en bloques por páginas (prohibido crear secciones tipo "Páginas 1-2", "Páginas 3-4"). Cada entrada de "secciones" debe ser un capítulo real o sección preliminar/final del libro.
-3. Usa los números de página exactos de los marcadores ⟦PN⟧.
-4. Si hay tabla de contenidos (TOC) en el documento, úsala como fuente principal verificando las páginas reales de los marcadores ⟦PN⟧.
-5. No fragmentes un capítulo en decenas de subsecciones pequeñas: agrupa por capítulos principales (máximo 25–30 entradas).
-6. En "indice_texto" y en todos los campos usa SOLO texto plano legible (PROHIBIDO devolver HTML, etiquetas <...> o checkboxes).
-7. Responde ÚNICAMENTE con el objeto JSON válido (sin texto antes ni después, sin bloques \`\`\`json, sin HTML).`;
+1. JERARQUÍA INTELIGENTE DE CABECERAS (H1, H2, H3, H4 — SIN INVENTAR NI CORTAR):
+   - Lee fielmente la estructura real del documento y asigna "nivel": 1 (H1, titular principal), 2 (H2, subtítulo principal), 3 (H3, sub-subtítulo) o 4 (H4, subtítulo menor) ÚNICAMENTE cuando el índice o libro tenga una jerarquía real y explícita de capítulos y subcapítulos.
+   - REPORTES SIMPLES O ARTÍCULOS: Si es un reporte simple, guía breve o documento sin subcapítulos formales en el índice, NO conviertas cada subtítulo interno en una fila del índice ni inventes cortes artificiales; deja las secciones principales en "nivel": 1 (H1) y mantén los subtítulos internos dentro del cuerpo de su capítulo.
+   - LIBROS ESTRUCTURADOS CON H1–H4: Si el libro sí tiene capítulos principales (H1) y dentro de ellos subcapítulos o apartados claramente marcados en la tabla de contenidos o encabezados (H2, H3, H4), respeta su jerarquía exacta (1 para H1, 2 para H2, 3 para H3, 4 para H4) cubriendo sus páginas exactas sin dejar huecos. Si hay duda sobre si una entrada es subnivel, usa "nivel": 1 por defecto.
+2. PROHIBIDO FRAGMENTAR O FUSIONAR CAPÍTULOS: Nunca dividas un capítulo continuo largo en partes artificiales ni fusiones dos capítulos distintos en una sola entrada.
+3. PORTADA Y TÍTULO EN ESPAÑOL: Si las primeras páginas contienen la portada o página de título del libro, identifícala con "tipo": "portada", "nivel": 1, "titulo_es": "Portada", y asegúrate de devolver "titulo_es" y "subtitulo_es" en la raíz con la traducción editorial completa al español para que la portada y el archivo exportado salgan correctamente en español.
+4. IGNORA CABECERAS, PIES DE PÁGINA Y COPYRIGHT REPETIDO: Ignora por completo cualquier línea repetida de pie de página, cabecera, aviso de copyright (ej. "Copyright © ... Todos los derechos reservados") o número de página. Usa siempre comillas estándar "..." y nunca comillas angulares («...»).
+5. CORRESPONDENCIA EXACTA 1 A 1: "indice_texto" y "secciones" DEBEN tener EXACTAMENTE el mismo número de elementos y en el mismo orden.
+6. Cubre TODAS las páginas desde la 1 hasta la {{PAGE_COUNT}} sin huecos usando los marcadores ⟦PN⟧. En "titulo_original", copia literalmente la línea de título tal como aparece en el texto original para poder delimitar secciones que comparten una misma página.
+7. Si existe tabla de contenidos (TOC) real en el documento, úsala como referencia principal verificando sus páginas reales en ⟦PN⟧ y conservando sus niveles (H1, H2, H3, H4).
+8. En "indice_texto" y en todos los campos usa SOLO texto plano legible (PROHIBIDO devolver HTML, etiquetas <...> o checkboxes).
+9. Responde ÚNICAMENTE con el objeto JSON válido (sin texto antes ni después, sin bloques \`\`\`json, sin HTML).`;
+
+export function renderAnalysisPromptTemplate(
+  template: string | undefined,
+  params: {
+    pageCount: number;
+    startText: string;
+    candidatesText: string;
+    documentTitle?: string;
+  }
+): string {
+  const source = template?.trim() ? template : ANALYSIS_PROMPT_TEMPLATE;
+  const docTitle = params.documentTitle?.trim() || 'Documento principal';
+  let rendered = source
+    .replace(/\{\{PAGE_COUNT\}\}/g, String(params.pageCount))
+    .replace(/\{\{DOCUMENT_TITLE\}\}/g, docTitle)
+    .replace(/\{\{START_TEXT\}\}/g, params.startText)
+    .replace(/\{\{CANDIDATES_TEXT\}\}/g, params.candidatesText);
+
+  if (!source.includes('{{START_TEXT}}')) {
+    rendered += `\n\nINICIO DEL DOCUMENTO:\n${params.startText}`;
+  }
+  if (!source.includes('{{CANDIDATES_TEXT}}')) {
+    rendered += `\n\nLÍNEAS CANDIDATAS A TÍTULOS:\n${params.candidatesText}`;
+  }
+  return rendered;
+}
+
+export function buildAnalysisPrompt(params: {
+  pageCount: number;
+  startText: string;
+  candidatesText: string;
+  documentTitle?: string;
+}): string {
+  return renderAnalysisPromptTemplate(ANALYSIS_PROMPT_TEMPLATE, params);
+}
+
+export const SECTION_SUMMARY_PROMPT_TEMPLATE = `Resume esta sección en español en 2 o 3 líneas claras y directas (qué tema aborda y qué ideas clave presenta). No empieces con 'Esta sección trata de...'. Ve directo al contenido.
+
+SECCIÓN: {{SECTION_TITLE}}
+TEXTO:
+{{SECTION_TEXT}}`;
+
+export function renderSectionSummaryPromptTemplate(
+  template: string | undefined,
+  params: {
+    sectionTitle: string;
+    sectionText: string;
+  }
+): string {
+  const source = template?.trim() ? template : SECTION_SUMMARY_PROMPT_TEMPLATE;
+  let rendered = source
+    .replace(/\{\{SECTION_TITLE\}\}/g, params.sectionTitle)
+    .replace(/\{\{SECTION_TEXT\}\}/g, params.sectionText);
+
+  if (!source.includes('{{SECTION_TEXT}}')) {
+    rendered += `\n\nSECCIÓN: ${params.sectionTitle}\nTEXTO:\n${params.sectionText}`;
+  }
+  return rendered;
 }
 
 export function buildSectionSummaryPrompt(params: {
   sectionTitle: string;
   sectionText: string;
 }): string {
-  return `Resume esta sección en español en 2 o 3 líneas claras y directas (qué tema aborda y qué ideas clave presenta). No empieces con 'Esta sección trata de...'. Ve directo al contenido.
+  return renderSectionSummaryPromptTemplate(SECTION_SUMMARY_PROMPT_TEMPLATE, params);
+}
 
-SECCIÓN: ${params.sectionTitle}
-TEXTO:
-${params.sectionText}`;
+export const BLOCK_TRANSLATION_PROMPT_TEMPLATE = `Eres un traductor editorial profesional. Traduce exclusivamente el capítulo o sección indicada al {{TARGET_LANGUAGE}} con total fidelidad estructural y naturalidad, manteniendo exactamente la misma estructura visual y de párrafos del libro original.
+
+CAPÍTULO O SECCIÓN: {{SECTION_TITLE}} (Cabecera asignada: H{{SECTION_LEVEL}})
+
+REGLAS ESTRICTAS:
+1. Traduce ÚNICAMENTE los párrafos proporcionados de este capítulo (no traduzcas por páginas ni agregues, repitas o inventes contenido de otros capítulos o secciones).
+2. FIDELIDAD Y ESTRUCTURA IDÉNTICA: Devuelve EXACTAMENTE {{PARAGRAPH_COUNT}} párrafo(s), separados por una línea en blanco, en el mismo orden. Cada párrafo traducido debe mantener la misma cantidad y densidad de oraciones que el original para conservar la cadencia y el ritmo de lectura (pacing) diseñado por el autor. Respeta los saltos de línea tal cual: un titular, subtítulo, línea suelta o frase corta se queda como su propio párrafo, nunca los unas con otros ni dividas un párrafo en dos. Si dentro de un párrafo hay saltos de línea simples, consérvalos en las mismas posiciones. No resumas, no omitas ni agregues ideas.
+3. TONO, TUTEO DIRECTO Y RITMO EDITORIAL: Cuando traduzcas al español, dirígete siempre al lector de **"tú"** (NUNCA de "usted"), manteniendo un tono cercano, natural y conversacional, como si una persona le hablara directamente a otra. Respeta las pausas, las frases directas y persuasivas y el impacto emocional del texto original. Conserva nombres propios de personas, productos o marcas tal cual salvo equivalente consagrado.
+4. FLUIDEZ, NATURALIDAD Y COMILLAS ESTÁNDAR ("..."): Evita traducciones literales o calcos sintácticos del inglés que suenen rígidos o robóticos; reorganiza el orden gramatical dentro de cada oración cuando sea necesario para lograr una lectura fluida y natural en español latino neutro. **COMILLAS OBLIGATORIAS:** Usa SIEMPRE comillas estándar \`"..."\` (por ejemplo: \`"vacilación prolongada"\`) en citas, diálogos, énfasis o términos citados. NUNCA uses comillas angulares \`«...»\` ni \`‹...›\`.
+5. NOTAS OPCIONALES DE TÉRMINO ORIGINAL (SOLO TÉRMINOS CLAVE): Únicamente en conceptos clave, metodologías propias del autor, modismos o expresiones técnicas donde ayude ver el inglés original (máximo 1 a 3 veces por bloque, sin saturar), añade inmediatamente después del término traducido la expresión original encerrada EXACTAMENTE entre corchetes angulares dobles así: ⟪término original⟫ (por ejemplo: *Piedra de toque* ⟪Touchstone⟫). NUNCA uses paréntesis normales (...) para estas notas ni alteres los paréntesis propios que ya trae el texto original.
+6. NO TRADUZCAS PIES DE PÁGINA, CABECERAS NI NÚMEROS DE PÁGINA: Si aparece algún pie de página, encabezado repetido de página o número de folio suelto (por ejemplo "Página 4", "Page 12", "1" aislado al final o inicio de una hoja), ignóralo y NO lo traduzcas ni lo incluyas (conservando intactos los párrafos de contenido real).
+7. Los marcadores de imagen [Imagen N] o [Imagen N: descripción] son intocables: cópialos exactamente con el mismo número N entre corchetes, sin moverlos y como su propio párrafo en el mismo lugar (traduce solo la descripción si la hay, nunca cambies "Imagen" ni el número).
+8. Conserva el formato, jerarquía de encabezados (H1, H2, H3, H4) y listas exactamente como en el original:
+   - JERARQUÍA DE TÍTULOS Y SUBTÍTULOS (MUY IMPORTANTE PARA EXPORTAR):
+     * El titular propio de esta sección tiene cabecera asignada **H{{SECTION_LEVEL}}**: usa \`#\` si es H1, \`##\` si es H2, \`###\` si es H3 o \`####\` si es H4 en su línea de apertura (nunca dejes el titular ni las palabras "Chapter", "Part", "Introduction", "Conclusion" o "Appendix" sin traducir al {{TARGET_LANGUAGE}}).
+     * Los subtítulos internos subordinados dentro del texto siguen la escala descendente (\`##\` H2, \`###\` H3, \`####\` H4) **únicamente** cuando el original traiga un subtítulo real.
+     * PROHIBIDO INVENTAR SUBTÍTULOS: Nunca agregues \`#\`, \`##\`, \`###\` ni \`####\` (ni envuelvas todo un párrafo en \`**negrita**\`) en frases cortas, preguntas, exclamaciones o líneas sueltas del cuerpo del texto que no tengan marca explícita de encabezado en el original. Si un párrafo o línea continúa una oración o pregunta del discurso normal (por ejemplo empieza en minúscula), mantenlo como párrafo normal sin prefijos \`#\` y sin inventar palabras para convertirlo en título.
+     * Si el párrafo original trae marcas explícitas como \`#\`, \`##\`, \`###\`, \`####\`, \`[H1]\` o \`[H2]\`, conviértelas siempre al prefijo Markdown correspondiente (\`#\`, \`##\`, \`###\`, \`####\`) con su texto traducido, sin inventar niveles donde no existen.
+   - TRADUCCIÓN DE PORTADA: Si la sección actual corresponde a la Portada (\`Portada\` / \`Cover\`), traduce completamente al {{TARGET_LANGUAGE}} el título del libro (como \`# Título en español\`), el subtítulo o promesa (como \`## Subtítulo en español\`) y cualquier bajada o etiqueta editorial, conservando intactos los nombres propios de autores, marcas o editoriales.
+   - Cada palabra, frase, titular, subtítulo o inicio de elemento de lista que esté en **negrita** (**...**) o *cursiva* (*...*) en el texto original DEBE conservar exactamente esa misma marca alrededor de su traducción equivalente (por ejemplo, si 1 palabra en negrita se traduce como 2 palabras, ambas palabras traducidas van dentro de **...**).
+   - Nunca uses etiquetas HTML como <u> ni comillas angulares \`«...»\` (usa siempre \`"..."\`); cierra toda marca de **negrita** o *cursiva* dentro del mismo párrafo y no inventes formatos en frases que no los tenían.
+   - Conserva las listas exactamente igual: viñetas (• o -) o numeración (1., 2., 3.) al inicio de cada elemento, respetando si parte de la viñeta va en **negrita** y el resto normal.
+9. Devuelve solo la traducción, sin encabezados adicionales, sin bloques \`\`\` ni etiquetas HTML.
+{{GLOSSARY_RULE}}{{CONTEXT_SECTION}}
+TEXTO DEL CAPÍTULO ({{PARAGRAPH_COUNT}} párrafos):
+{{JOINED_PARAGRAPHS}}`;
+
+export function renderBlockTranslationPromptTemplate(
+  template: string | undefined,
+  params: {
+    targetLanguage: string;
+    paragraphs: string[];
+    sectionTitle?: string;
+    sectionLevel?: 1 | 2 | 3 | 4;
+    glossaryTerms?: GlossaryTerm[];
+    previousBlockTail?: string;
+  }
+): string {
+  const nParagraphs = params.paragraphs.length;
+  const joinedParagraphs = params.paragraphs.join('\n\n');
+  const sectionTitle = params.sectionTitle?.trim() || 'Capítulo actual';
+  const sectionLevel = params.sectionLevel ?? 1;
+  const resolvedLanguage =
+    params.targetLanguage.trim().toLowerCase() === 'español'
+      ? 'español latino (neutro de Latinoamérica)'
+      : params.targetLanguage;
+
+  const glossaryRule =
+    params.glossaryTerms && params.glossaryTerms.length > 0
+      ? `10. GLOSARIO OBLIGATORIO (independiente de mayúsculas/minúsculas): Aplica obligatoriamente estas traducciones aunque en el texto original aparezcan con mayúscula inicial, todo en minúsculas o todo en mayúsculas (por ejemplo, si el glosario define "copy", aplica igual cuando el texto diga "Copy", "copy" o "COPY"). Respeta la mayúscula o minúscula inicial según corresponda en la frase traducida (si el original inicia con mayúscula o abre oración/título, empieza con mayúscula; si va en minúscula dentro de la oración, mantenla en minúscula): ${params.glossaryTerms
+          .map((t) => `${t.sourceTerm} → ${t.targetTerm}`)
+          .join('; ')}\n`
+      : '';
+
+  const contextSection = params.previousBlockTail?.trim()
+    ? `\nContexto del fragmento inmediatamente anterior (solo para coherencia sintáctica y continuidad; NO lo traduzcas ni lo repitas en la respuesta. Si el primer párrafo actual continúa una oración abierta del contexto anterior —por ejemplo empieza en minúscula o retoma una pregunta/frase—, tradúcelo conservando exactamente esa hilación natural sin convertirlo en título ni agregar palabras ausentes): ${params.previousBlockTail.trim()}\n`
+    : '';
+
+  const source = template?.trim() ? template : BLOCK_TRANSLATION_PROMPT_TEMPLATE;
+  let rendered = source
+    .replace(/\{\{TARGET_LANGUAGE\}\}/g, resolvedLanguage)
+    .replace(/\{\{SECTION_TITLE\}\}/g, sectionTitle)
+    .replace(/\{\{SECTION_LEVEL\}\}/g, String(sectionLevel))
+    .replace(/\{\{PARAGRAPH_COUNT\}\}/g, String(nParagraphs))
+    .replace(/\{\{GLOSSARY_RULE\}\}/g, glossaryRule)
+    .replace(/\{\{CONTEXT_SECTION\}\}/g, contextSection)
+    .replace(/\{\{JOINED_PARAGRAPHS\}\}/g, joinedParagraphs);
+
+  if (!source.includes('{{SECTION_LEVEL}}') && sectionLevel > 1) {
+    rendered += `\nNota de cabecera: el título propio de esta sección tiene jerarquía H${sectionLevel} (usa ${'#'.repeat(sectionLevel)} si abres con título).`;
+  }
+  if (!source.includes('{{GLOSSARY_RULE}}') && glossaryRule) {
+    rendered += `\n${glossaryRule.trim()}`;
+  }
+  if (!source.includes('{{CONTEXT_SECTION}}') && contextSection) {
+    rendered += `\n${contextSection.trim()}`;
+  }
+  if (!source.includes('{{JOINED_PARAGRAPHS}}')) {
+    rendered += `\n\nTEXTO (${nParagraphs} párrafos al ${resolvedLanguage}):\n${joinedParagraphs}`;
+  }
+
+  return rendered;
 }
 
 export function buildBlockTranslationPrompt(params: {
   targetLanguage: string;
   paragraphs: string[];
+  sectionTitle?: string;
+  sectionLevel?: 1 | 2 | 3 | 4;
   glossaryTerms?: GlossaryTerm[];
   previousBlockTail?: string;
 }): string {
-  const nParagraphs = params.paragraphs.length;
-  const joinedParagraphs = params.paragraphs.join('\n\n');
-
-  const rules: string[] = [
-    '1. Mantén el tono, el estilo y el registro del original.',
-    '2. No resumas ni omitas nada. Traduce todo.',
-    '3. Si aparecen nombres propios de personas o marcas conocidas, déjalos tal cual salvo que tengan equivalente consagrado.',
-    '4. Si hay encabezados o títulos breves, tradúcelos con naturalidad.',
-    '5. Formato de salida: usa markdown limpio: **negrita** para énfasis y ## para títulos si aplica. No devuelvas etiquetas XML ni HTML.',
-    `6. MUY IMPORTANTE: El texto tiene EXACTAMENTE ${nParagraphs} párrafos separados por una línea en blanco. Tu traducción DEBE tener EXACTAMENTE ${nParagraphs} párrafos separados por una línea en blanco, en el mismo orden.`,
-  ];
-
-  if (params.glossaryTerms && params.glossaryTerms.length > 0) {
-    const glossaryPairs = params.glossaryTerms
-      .map((t) => `${t.sourceTerm} → ${t.targetTerm}`)
-      .join('; ');
-    rules.push(`7. Usa obligatoriamente estas traducciones del glosario: ${glossaryPairs}`);
-  }
-
-  const contextSection = params.previousBlockTail?.trim()
-    ? `\nContexto del bloque anterior (solo para coherencia; NO lo traduzcas ni lo incluyas en la respuesta): ${params.previousBlockTail.trim()}\n`
-    : '';
-
-  return `Eres un traductor editorial profesional. Traduce el siguiente bloque de texto al ${params.targetLanguage} con fidelidad, naturalidad y fluidez.
-
-REGLAS:
-${rules.join('\n')}
-${contextSection}
-TEXTO:
-${joinedParagraphs}`;
+  return renderBlockTranslationPromptTemplate(BLOCK_TRANSLATION_PROMPT_TEMPLATE, params);
 }

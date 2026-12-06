@@ -1,11 +1,11 @@
 'use client';
 
 import * as React from 'react';
-import { Activity, Trash2 } from 'lucide-react';
+import { Activity, RefreshCw, Trash2 } from 'lucide-react';
 import { PageHeader } from '@/components/layout/PageHeader';
 import { useApp } from '@/components/providers/AppProviders';
 import { Button } from '@/components/ui/Button';
-import { Card } from '@/components/ui/Card';
+import { Card, CardHeader } from '@/components/ui/Card';
 import { ConfirmModal } from '@/components/ui/ConfirmModal';
 import { EmptyState } from '@/components/ui/EmptyState';
 import { SelectInput } from '@/components/ui/FormControls';
@@ -24,9 +24,10 @@ const ACTION_LABELS: Record<ActivityAction, string> = {
   utility: 'Utilidad PDF',
   backup: 'Respaldo',
   config: 'Configuración',
+  prompt: 'Prompt / IA',
 };
 
-export function ActivityView() {
+export function ActivityView({ embedded = false }: { embedded?: boolean }) {
   const { notify } = useApp();
   const initialSnap = React.useMemo(() => getCachedSnapshot(), []);
   const [loading, setLoading] = React.useState(!initialSnap.activities);
@@ -34,6 +35,17 @@ export function ActivityView() {
   const [filter, setFilter] = React.useState<string>('all');
   const [confirmClearOpen, setConfirmClearOpen] = React.useState(false);
   const [clearing, setClearing] = React.useState(false);
+
+  const refreshLogs = React.useCallback(async () => {
+    try {
+      const list = await getRepository().listActivity();
+      setLogs(list);
+    } catch {
+      // ignore
+    } finally {
+      setLoading(false);
+    }
+  }, []);
 
   React.useEffect(() => {
     let mounted = true;
@@ -72,19 +84,54 @@ export function ActivityView() {
 
   return (
     <div>
-      <PageHeader
-        title="Actividad"
-        subtitle="Registro local de análisis, traducciones, exportaciones, respaldos y utilidades."
-        breadcrumbs={[{ label: 'Inicio', href: '/' }, { label: 'Actividad' }]}
-        actions={
-          logs.length > 0 ? (
-            <Button variant="secondary" onClick={() => setConfirmClearOpen(true)}>
-              <Trash2 className="w-4 h-4" />
-              <span>Limpiar historial</span>
-            </Button>
-          ) : undefined
-        }
-      />
+      {!embedded ? (
+        <PageHeader
+          title="Actividad"
+          subtitle="Registro local de prompts ejecutados, análisis, traducciones, exportaciones, respaldos y utilidades."
+          breadcrumbs={[{ label: 'Inicio', href: '/' }, { label: 'Actividad' }]}
+          actions={
+            logs.length > 0 ? (
+              <Button variant="secondary" onClick={() => setConfirmClearOpen(true)}>
+                <Trash2 className="w-4 h-4" />
+                <span>Limpiar historial</span>
+              </Button>
+            ) : undefined
+          }
+        />
+      ) : (
+        <Card className="mb-4">
+          <CardHeader className="flex-wrap">
+            <div>
+              <h2 className="text-base font-medium text-[var(--text)]">
+                Actividad de prompts y operaciones ({logs.length})
+              </h2>
+              <p className="text-xs text-[var(--text-muted)] mt-0.5">
+                Historial local de los prompts ejecutados, análisis, traducciones, exportaciones y respaldos.
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => void refreshLogs()}
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>Actualizar</span>
+              </Button>
+              {logs.length > 0 && (
+                <Button
+                  size="sm"
+                  variant="danger"
+                  onClick={() => setConfirmClearOpen(true)}
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>Limpiar historial</span>
+                </Button>
+              )}
+            </div>
+          </CardHeader>
+        </Card>
+      )}
 
       <div className="mb-4 max-w-xs">
         <SelectInput
@@ -107,7 +154,7 @@ export function ActivityView() {
         <EmptyState
           icon={Activity}
           title="Sin actividad registrada"
-          description="Aquí aparecerán los análisis, traducciones, exportaciones y operaciones realizadas en la aplicación."
+          description="Aquí aparecerán los prompts ejecutados, análisis, traducciones, exportaciones y operaciones realizadas en la aplicación."
         />
       ) : (
         <Card className="overflow-hidden">
@@ -116,7 +163,7 @@ export function ActivityView() {
               <thead>
                 <tr className="bg-[var(--surface-secondary)] border-b border-[var(--border)] text-xs font-medium text-[var(--text-muted)]">
                   <th className="py-3 px-4">Tipo</th>
-                  <th className="py-3 px-4">Evento</th>
+                  <th className="py-3 px-4">Evento / Prompt</th>
                   <th className="py-3 px-4">Detalle</th>
                   <th className="py-3 px-4 text-right">Costo</th>
                   <th className="py-3 px-4 text-right">Fecha</th>
@@ -130,7 +177,11 @@ export function ActivityView() {
                   >
                     <td className="py-3 px-4">
                       <StatusBadge
-                        tone={item.action === 'translate' ? 'info' : 'neutral'}
+                        tone={
+                          item.action === 'translate' || item.action === 'prompt'
+                            ? 'info'
+                            : 'neutral'
+                        }
                         label={ACTION_LABELS[item.action] ?? item.action}
                       />
                     </td>

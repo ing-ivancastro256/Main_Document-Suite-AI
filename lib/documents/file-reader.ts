@@ -1,4 +1,11 @@
 import JSZip from 'jszip';
+import {
+  cleanStoredDocumentPages,
+  detectRepeatedMarginKeys,
+  isCopyrightOrBoilerplateLine,
+  isStandalonePageNumberLine,
+  normalizeMarginLineKey,
+} from '@/lib/documents/page-cleaner';
 import type { DocumentPage, FileFormat, PageTextSpan } from '@/lib/types/domain';
 
 export interface ParsedDocumentPayload {
@@ -11,37 +18,8 @@ export interface ParsedDocumentPayload {
   coverDataUrl?: string;
 }
 
-const HEADING_KEYWORDS = [
-  'chapter',
-  'capítulo',
-  'capitulo',
-  'part',
-  'parte',
-  'section',
-  'sección',
-  'seccion',
-  'appendix',
-  'anexo',
-  'apéndice',
-  'apendice',
-  'introduction',
-  'introducción',
-  'introduccion',
-  'conclusion',
-  'conclusión',
-  'prolog',
-  'prólogo',
-  'epilog',
-  'epílogo',
-  'preface',
-  'prefacio',
-  'index',
-  'índice',
-  'contents',
-  'contenido',
-  'summary',
-  'resumen',
-];
+const STRUCTURAL_HEADING_START_RE =
+  /^(?:chapter|cap[ií]tulo|cap\.?|part|parte|section|secci[oó]n|appendix|anexo|ap[eé]ndice|about the author|sobre el autor|introduction|introducci[oó]n|conclusion|conclusi[oó]n|preface|prefacio|prologue|pr[oó]logo|epilogue|ep[ií]logo|foreword|acknowledg(?:e)?ments|agradecimientos|table of contents|contents|[ií]ndice|copyright|disclaimer|descargo|summary|resumen)\b/i;
 
 function cleanDocumentTitle(fileName: string): string {
   return fileName.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').trim() || fileName;
@@ -131,12 +109,33 @@ async function readPdfFile(file: File): Promise<ParsedDocumentPayload> {
   pdfjsLib.GlobalWorkerOptions.workerSrc = '/pdf.worker.min.mjs';
 
   const buffer = await file.arrayBuffer();
-  const loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(buffer) });
+  const loadingTask = pdfjsLib.getDocument({
+    data: new Uint8Array(buffer),
+    fontExtraProperties: true,
+  });
   const pdf = await loadingTask.promise;
 
   const pages: DocumentPage[] = [];
   let totalTextChars = 0;
   let coverDataUrl: string | undefined;
+
+  type ExtractedLine = {
+    y: number;
+    text: string;
+    plainText: string;
+    endX: number;
+    fontSize: number;
+    bold: boolean;
+    italic: boolean;
+  };
+  type RawExtractedPage = {
+    pageNumber: number;
+    lines: ExtractedLine[];
+    maxLineRightX: number;
+    imageMarkers: Array<{ y: number; marker: string }>;
+    imageCount: number;
+  };
+  const rawPagesData: RawExtractedPage[] = [];
 
   // Render first page cover thumbnail at scale 1.2 JPEG 0.7
   if (pdf.numPages >= 1 && typeof document !== 'undefined') {
@@ -154,39 +153,236 @@ async function readPdfFile(file: File): Promise<ParsedDocumentPayload> {
   }
 
   const OPS = pdfjsLib.OPS;
+  let globalImageCounter = 0;
+
+  const multiplyMatrix = (
+    m1: [number, number, number, number, number, number],
+    m2: [number, number, number, number, number, number]
+  ): [number, number, number, number, number, number] => [
+    m1[0] * m2[0] + m1[2] * m2[1],
+    m1[1] * m2[0] + m1[3] * m2[1],
+    m1[0] * m2[2] + m1[2] * m2[3],
+    m1[1] * m2[2] + m1[3] * m2[3],
+    m1[0] * m2[4] + m1[2] * m2[5] + m1[4],
+    m1[1] * m2[4] + m1[3] * m2[5] + m1[5],
+  ];
+
+  interface PdfFontObjectLike {
+    name?: string;
+    loadedName?: string;
+    fallbackName?: string;
+    bold?: boolean;
+    black?: boolean;
+    italic?: boolean;
+    cssFontInfo?: {
+      fontFamily?: string;
+      fontWeight?: string | number;
+      italicAngle?: number;
+    };
+  }
+
+  const resolveCommonObjFont = async (
+    page: Awaited<ReturnType<typeof pdf.getPage>>,
+    fontName: string
+  ): Promise<PdfFontObjectLike | null> => {
+    if (!fontName || !page.commonObjs) return null;
+    try {
+      if (page.commonObjs.has?.(fontName)) {
+        return (page.commonObjs.get(fontName) as PdfFontObjectLike | null) ?? null;
+      }
+      return await new Promise<PdfFontObjectLike | null>((resolve) => {
+        let settled = false;
+        const timer = setTimeout(() => {
+          if (!settled) {
+            settled = true;
+            resolve(null);
+          }
+        }, 120);
+        try {
+          page.commonObjs.get(
+            fontName,
+            (obj: unknown) => {
+              if (!settled) {
+                settled = true;
+                clearTimeout(timer);
+                resolve((obj as PdfFontObjectLike | null) ?? null);
+              }
+            },
+            () => {
+              if (!settled) {
+                settled = true;
+                clearTimeout(timer);
+                resolve(null);
+              }
+            }
+          );
+        } catch {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            resolve(null);
+          }
+        }
+      });
+    } catch {
+      return null;
+    }
+  };
 
   for (let pageNum = 1; pageNum <= pdf.numPages; pageNum += 1) {
     const page = await pdf.getPage(pageNum);
-    const textContent = await page.getTextContent();
-    const stylesMap = textContent.styles ?? {};
 
     let imageCount = 0;
+    const imageMarkers: Array<{ y: number; marker: string }> = [];
     try {
       const opList = await page.getOperatorList();
-      for (const fn of opList.fnArray) {
-        if (
+      let ctm: [number, number, number, number, number, number] = [1, 0, 0, 1, 0, 0];
+      const stack: Array<[number, number, number, number, number, number]> = [];
+      const recordedBoxes: Array<{ x: number; y: number }> = [];
+
+      const recordImageAt = (mat: [number, number, number, number, number, number]) => {
+        const w = Math.hypot(mat[0], mat[1]);
+        const h = Math.hypot(mat[2], mat[3]);
+        if (w >= 12 && h >= 12) {
+          const midX = mat[4] + 0.5 * (mat[0] + mat[2]);
+          const midY = mat[5] + 0.5 * (mat[1] + mat[3]);
+          const isDuplicate = recordedBoxes.some(
+            (b) => Math.abs(b.y - midY) < 8 && Math.abs(b.x - midX) < 12
+          );
+          if (!isDuplicate) {
+            recordedBoxes.push({ x: midX, y: midY });
+            imageCount += 1;
+            globalImageCounter += 1;
+            imageMarkers.push({
+              y: midY,
+              marker: `[Imagen ${globalImageCounter}]`,
+            });
+          }
+        }
+      };
+
+      for (let opIdx = 0; opIdx < opList.fnArray.length; opIdx += 1) {
+        const fn = opList.fnArray[opIdx];
+        const args = opList.argsArray[opIdx] as unknown[] | undefined;
+
+        if (fn === OPS.save) {
+          stack.push([...ctm]);
+        } else if (fn === OPS.restore) {
+          const prev = stack.pop();
+          if (prev) ctm = prev;
+        } else if (fn === OPS.transform && Array.isArray(args) && args.length >= 6) {
+          ctm = multiplyMatrix(ctm, [
+            Number(args[0] ?? 1),
+            Number(args[1] ?? 0),
+            Number(args[2] ?? 0),
+            Number(args[3] ?? 1),
+            Number(args[4] ?? 0),
+            Number(args[5] ?? 0),
+          ]);
+        } else if (fn === OPS.paintFormXObjectBegin) {
+          stack.push([...ctm]);
+          const mat = args?.[0];
+          if (Array.isArray(mat) && mat.length >= 6) {
+            ctm = multiplyMatrix(ctm, [
+              Number(mat[0] ?? 1),
+              Number(mat[1] ?? 0),
+              Number(mat[2] ?? 0),
+              Number(mat[3] ?? 1),
+              Number(mat[4] ?? 0),
+              Number(mat[5] ?? 0),
+            ]);
+          }
+        } else if (fn === OPS.paintFormXObjectEnd) {
+          const prev = stack.pop();
+          if (prev) ctm = prev;
+        } else if (
           fn === OPS.paintImageXObject ||
           fn === OPS.paintInlineImageXObject ||
           fn === OPS.paintImageMaskXObject
         ) {
-          imageCount += 1;
+          recordImageAt(ctm);
+        } else if (fn === OPS.paintImageXObjectRepeat && Array.isArray(args)) {
+          const scaleX = Number(args[1] ?? 1);
+          const scaleY = Number(args[2] ?? 1);
+          const positions = args[3];
+          if (Array.isArray(positions)) {
+            for (let p = 0; p + 1 < positions.length; p += 2) {
+              const px = Number(positions[p] ?? 0);
+              const py = Number(positions[p + 1] ?? 0);
+              const sub = multiplyMatrix(ctm, [scaleX, 0, 0, scaleY, px, py]);
+              recordImageAt(sub);
+            }
+          }
         }
       }
     } catch {
       imageCount = 0;
     }
 
+    const textContent = await page.getTextContent();
+    const stylesMap = textContent.styles ?? {};
+
     interface PositionedItem {
       str: string;
       x: number;
       y: number;
+      width: number;
       fontSize: number;
       bold: boolean;
       italic: boolean;
       hasEOL: boolean;
     }
 
-    const items: PositionedItem[] = [];
+    const uniqueFontNames = new Set<string>();
+    for (const rawItem of textContent.items) {
+      if ('fontName' in rawItem && rawItem.fontName) {
+        uniqueFontNames.add(rawItem.fontName);
+      }
+    }
+
+    const fontStyleCache = new Map<string, { bold: boolean; italic: boolean }>();
+    await Promise.all(
+      Array.from(uniqueFontNames).map(async (fontName) => {
+        const fontMeta = stylesMap[fontName] as { fontFamily?: string } | undefined;
+        const fontObj = await resolveCommonObjFont(page, fontName);
+        const cssWeight = fontObj?.cssFontInfo?.fontWeight;
+        const numericWeight =
+          typeof cssWeight === 'number'
+            ? cssWeight
+            : typeof cssWeight === 'string' && /^\d+$/.test(cssWeight.trim())
+            ? Number(cssWeight.trim())
+            : 0;
+        const cssBold =
+          numericWeight >= 600 ||
+          (typeof cssWeight === 'string' && /bold|black|heavy|semi|demi/i.test(cssWeight));
+        const cssItalic = Boolean(
+          fontObj?.cssFontInfo?.italicAngle && fontObj.cssFontInfo.italicAngle !== 0
+        );
+
+        const descriptor = `${fontName} ${fontObj?.name ?? ''} ${fontObj?.loadedName ?? ''} ${fontObj?.fallbackName ?? ''} ${fontObj?.cssFontInfo?.fontFamily ?? ''} ${fontMeta?.fontFamily ?? ''}`.toLowerCase();
+        const bold =
+          Boolean(fontObj?.bold) ||
+          Boolean(fontObj?.black) ||
+          cssBold ||
+          /(?:bold|black|heavy|semibold|demibold|demi|extrabold|ultrabold|[-_,+](?:bd|b)(?:\b|$|[0-9])|(?:700|800|900))/.test(
+            descriptor
+          );
+        const italic =
+          Boolean(fontObj?.italic) ||
+          cssItalic ||
+          /(?:italic|oblique|slant|cursiv|[-_,+](?:it|obl|i|bi)(?:\b|$|[0-9]))/.test(
+            descriptor
+          );
+
+        fontStyleCache.set(fontName, { bold, italic });
+      })
+    );
+
+    const resolvePdfFontStyle = (fontName: string): { bold: boolean; italic: boolean } => {
+      return fontStyleCache.get(fontName) ?? { bold: false, italic: false };
+    };
+
+    const rawItems: PositionedItem[] = [];
     for (const rawItem of textContent.items) {
       if (!('str' in rawItem)) continue;
       const str = rawItem.str;
@@ -195,38 +391,128 @@ async function readPdfFile(file: File): Promise<ParsedDocumentPayload> {
       const fontSize = Math.round(Math.hypot(transform[0], transform[1]) || transform[3] || 12);
       const x = transform[4] ?? 0;
       const y = transform[5] ?? 0;
+      const rawWidth = typeof rawItem.width === 'number' && rawItem.width > 0 ? rawItem.width : 0;
       const fontName = rawItem.fontName ?? '';
-      const fontMeta = stylesMap[fontName] as { fontFamily?: string } | undefined;
-      const descriptor = `${fontName} ${fontMeta?.fontFamily ?? ''}`.toLowerCase();
-      items.push({
+      const fontStyle = resolvePdfFontStyle(fontName);
+      rawItems.push({
         str,
         x,
         y,
+        width: rawWidth,
         fontSize,
-        bold: descriptor.includes('bold') || descriptor.includes('black') || descriptor.includes('heavy'),
-        italic: descriptor.includes('italic') || descriptor.includes('oblique'),
+        bold: fontStyle.bold,
+        italic: fontStyle.italic,
         hasEOL: Boolean(rawItem.hasEOL),
       });
     }
 
+    // Deduplicate simulated-bold PDF items (same text drawn twice with slight offset)
+    const items: PositionedItem[] = [];
+    for (const item of rawItems) {
+      const trimmedStr = item.str.trim();
+      if (trimmedStr) {
+        const dup = items.find(
+          (prev) =>
+            prev.str.trim() === trimmedStr &&
+            Math.abs(prev.x - item.x) <= 1.8 &&
+            Math.abs(prev.y - item.y) <= 1.8
+        );
+        if (dup) {
+          dup.bold = true;
+          continue;
+        }
+      }
+      items.push(item);
+    }
+
+    const formatStyledSegments = (
+      segments: Array<{ text: string; bold: boolean; italic: boolean }>
+    ): string => {
+      const merged: Array<{ text: string; bold: boolean; italic: boolean }> = [];
+      for (let sIdx = 0; sIdx < segments.length; sIdx += 1) {
+        const seg = segments[sIdx];
+        if (!seg.text) continue;
+        const last = merged[merged.length - 1];
+        const next = segments[sIdx + 1];
+        const isBridgingSpace =
+          !seg.text.trim() &&
+          Boolean(last) &&
+          Boolean(next) &&
+          last.bold === next.bold &&
+          last.italic === next.italic &&
+          (last.bold || last.italic);
+        if (last && ((last.bold === seg.bold && last.italic === seg.italic) || isBridgingSpace)) {
+          last.text += seg.text;
+        } else {
+          merged.push({ ...seg });
+        }
+      }
+      return merged
+        .map((seg) => {
+          const collapsed = seg.text.replace(/\s+/g, ' ');
+          if (!collapsed.trim()) return collapsed;
+          if (!seg.bold && !seg.italic) return collapsed;
+          const lead = collapsed.match(/^\s*/)?.[0] ?? '';
+          const trail = collapsed.match(/\s*$/)?.[0] ?? '';
+          const core = collapsed.trim();
+          if (!core) return collapsed;
+          const marker = seg.bold && seg.italic ? '***' : seg.bold ? '**' : '*';
+          return `${lead}${marker}${core}${marker}${trail}`;
+        })
+        .join('')
+        .replace(/\s+/g, ' ')
+        .trim();
+    };
+
     // Group items into visual lines by vertical y proximity
-    const lines: Array<{ y: number; text: string; fontSize: number; bold: boolean; italic: boolean }> = [];
+    const lines: Array<{
+      y: number;
+      text: string;
+      plainText: string;
+      endX: number;
+      fontSize: number;
+      bold: boolean;
+      italic: boolean;
+    }> = [];
     let currentLineItems: PositionedItem[] = [];
 
     const flushLine = () => {
       if (currentLineItems.length === 0) return;
       currentLineItems.sort((a, b) => a.x - b.x);
-      let lineText = '';
+      const segments: Array<{ text: string; bold: boolean; italic: boolean }> = [];
+      let plainLine = '';
       let prevEndX = -Infinity;
+      let prevItem: PositionedItem | null = null;
+
       for (const item of currentLineItems) {
-        if (lineText && item.x - prevEndX > item.fontSize * 0.25 && !lineText.endsWith(' ') && !item.str.startsWith(' ')) {
-          lineText += ' ';
+        if (
+          plainLine &&
+          item.x - prevEndX > item.fontSize * 0.25 &&
+          !plainLine.endsWith(' ') &&
+          !item.str.startsWith(' ')
+        ) {
+          plainLine += ' ';
+          segments.push({
+            text: ' ',
+            bold: Boolean(prevItem?.bold && item.bold),
+            italic: Boolean(prevItem?.italic && item.italic),
+          });
         }
-        lineText += item.str;
-        prevEndX = item.x + item.str.length * item.fontSize * 0.45;
+        plainLine += item.str;
+        segments.push({
+          text: item.str,
+          bold: item.bold,
+          italic: item.italic,
+        });
+        const approxWidth =
+          item.width > 0 ? item.width : item.str.length * item.fontSize * 0.45;
+        prevEndX = item.x + approxWidth;
+        prevItem = item;
       }
-      const trimmed = lineText.replace(/\s+/g, ' ').trim();
-      if (trimmed) {
+
+      const plainTrimmed = plainLine.replace(/\s+/g, ' ').trim();
+      const formattedTrimmed = formatStyledSegments(segments);
+      if (plainTrimmed && formattedTrimmed) {
         const avgFontSize = Math.round(
           currentLineItems.reduce((acc, it) => acc + it.fontSize, 0) / currentLineItems.length
         );
@@ -236,7 +522,9 @@ async function readPdfFile(file: File): Promise<ParsedDocumentPayload> {
           currentLineItems.filter((it) => it.italic).length / currentLineItems.length;
         lines.push({
           y: currentLineItems[0].y,
-          text: trimmed,
+          text: formattedTrimmed,
+          plainText: plainTrimmed,
+          endX: prevEndX,
           fontSize: avgFontSize,
           bold: boldRatio >= 0.5,
           italic: italicRatio >= 0.5,
@@ -264,43 +552,186 @@ async function readPdfFile(file: File): Promise<ParsedDocumentPayload> {
     }
     flushLine();
 
-    // Assemble paragraphs based on vertical gaps between lines
-    const paragraphs: string[] = [];
-    const spans: PageTextSpan[] = [];
-    let currentPara: string[] = [];
+    // Order extracted lines visually from top of page to bottom before margin/heading analysis
+    lines.sort((a, b) => b.y - a.y);
 
-    for (let idx = 0; idx < lines.length; idx += 1) {
-      const line = lines[idx];
+    // Estimate right margin across lines to preserve intentional short line breaks
+    const sortedEndX = [...lines].map((l) => l.endX).sort((a, b) => a - b);
+    const maxLineRightX =
+      sortedEndX.length > 0
+        ? sortedEndX[Math.min(sortedEndX.length - 1, Math.floor(sortedEndX.length * 0.9))]
+        : 500;
+
+    rawPagesData.push({
+      pageNumber: pageNum,
+      lines,
+      maxLineRightX,
+      imageMarkers,
+      imageCount,
+    });
+  }
+
+  // Detect repeated running headers/footers across pages and standalone page numbers
+  const repeatedMarginKeys = detectRepeatedMarginKeys(
+    rawPagesData.map((p) => p.lines.map((l) => l.plainText))
+  );
+
+  for (const rawPage of rawPagesData) {
+    const len = rawPage.lines.length;
+    const filteredLines = rawPage.lines
+      .filter((line, idx) => {
+        const inTopMargin = idx < 3;
+        const inBottomMargin = idx >= Math.max(0, len - 3);
+        const inMarginZone = inTopMargin || inBottomMargin;
+        if (!inMarginZone) return true;
+
+        const plain = line.plainText.trim();
+        if (isStandalonePageNumberLine(plain)) return false;
+
+        if (rawPagesData.length >= 2) {
+          const key = normalizeMarginLineKey(plain);
+          if (repeatedMarginKeys.has(key)) return false;
+          if (inBottomMargin && isCopyrightOrBoilerplateLine(plain)) return false;
+        }
+        return true;
+      })
+      .map((line) => ({ ...line }));
+
+    // Compute modal body font size AFTER removing margins so running headers/footers never skew H1/H2
+    const fontSizeWeights = new Map<number, number>();
+    for (const line of filteredLines) {
+      fontSizeWeights.set(
+        line.fontSize,
+        (fontSizeWeights.get(line.fontSize) ?? 0) + line.plainText.length
+      );
+    }
+    let modalBodyFontSize = 12;
+    let bestWeight = -1;
+    for (const [fSize, weight] of fontSizeWeights.entries()) {
+      if (weight > bestWeight) {
+        bestWeight = weight;
+        modalBodyFontSize = fSize;
+      }
+    }
+
+    for (const line of filteredLines) {
+      const isList = /^(?:[•●▪◦–-]|\d+[.)])\s+/.test(line.plainText);
+      const startsLowerOrContinuation = /^[\p{Ll},;:)\]}»”]/u.test(
+        line.plainText
+      );
+      const isStructuralLine =
+        !isList &&
+        !startsLowerOrContinuation &&
+        line.plainText.length < 120 &&
+        !/[,;]$/.test(line.plainText);
+
+      if (isStructuralLine && line.fontSize >= modalBodyFontSize + 3.0) {
+        const cleanHeading = line.text
+          .replace(/^#{1,6}\s+/, '')
+          .replace(/^\*{1,3}(.+?)\*{1,3}$/, '$1')
+          .trim();
+        line.bold = true;
+        line.text = `# ${cleanHeading}`;
+      } else if (isStructuralLine && line.fontSize >= modalBodyFontSize + 1.2) {
+        const cleanHeading = line.text
+          .replace(/^#{1,6}\s+/, '')
+          .replace(/^\*{1,3}(.+?)\*{1,3}$/, '$1')
+          .trim();
+        line.bold = true;
+        line.text = `## ${cleanHeading}`;
+      }
+    }
+
+    type PageBlock = { y: number; text: string };
+    const pageBlocks: PageBlock[] = [];
+    const spans: PageTextSpan[] = [];
+    let currentParaLines: string[] = [];
+    let currentParaTopY = filteredLines[0]?.y ?? 0;
+
+    const flushParagraph = () => {
+      if (currentParaLines.length === 0) return;
+      pageBlocks.push({
+        y: currentParaTopY,
+        text: currentParaLines.join('\n').trim(),
+      });
+      currentParaLines = [];
+    };
+
+    const isListStart = (plain: string) =>
+      /^(?:[•●▪◦–-]|\d+[.)])\s+/.test(plain);
+
+    for (let idx = 0; idx < filteredLines.length; idx += 1) {
+      const line = filteredLines[idx];
       spans.push({
-        text: line.text,
+        text: line.plainText,
         fontSize: line.fontSize,
         bold: line.bold,
         italic: line.italic,
       });
 
-      if (idx > 0) {
-        const prev = lines[idx - 1];
-        const gap = Math.abs(prev.y - line.y);
-        const threshold = Math.max(prev.fontSize, line.fontSize) * 1.55;
-        if (gap > threshold && currentPara.length > 0) {
-          paragraphs.push(currentPara.join(' '));
-          currentPara = [];
+      const normalizedLine = line.text.replace(/^(\*{1,3})?[●▪◦]\s+/, '$1• ');
+
+      if (idx === 0) {
+        currentParaTopY = line.y;
+        currentParaLines.push(normalizedLine);
+        continue;
+      }
+
+      const prev = filteredLines[idx - 1];
+      const gap = Math.abs(prev.y - line.y);
+      const paragraphThreshold = Math.max(prev.fontSize, line.fontSize) * 1.55;
+      const startsList = isListStart(line.plainText);
+      const prevWasList = isListStart(prev.plainText);
+      const prevWasStandaloneHeading =
+        prev.bold &&
+        !prevWasList &&
+        !/^[\p{Ll},;:)\]}»”]/u.test(prev.plainText) &&
+        prev.plainText.length < 100 &&
+        !/[.,;:!?]$/.test(prev.plainText) &&
+        !line.bold;
+
+      if (gap > paragraphThreshold || startsList || prevWasStandaloneHeading) {
+        flushParagraph();
+        currentParaTopY = line.y;
+        currentParaLines.push(normalizedLine);
+      } else {
+        const prevEndedEarly =
+          rawPage.maxLineRightX > 120 &&
+          prev.endX < rawPage.maxLineRightX - prev.fontSize * 5.5;
+        const styleTransition =
+          Math.abs(prev.fontSize - line.fontSize) >= 1.5 ||
+          (!prevWasList &&
+            prev.bold &&
+            prev.plainText.length < 90 &&
+            !/^[\p{Ll},;:)\]}»”]/u.test(prev.plainText) &&
+            !/[.,;:!?]$/.test(prev.plainText));
+        if (prevEndedEarly || styleTransition) {
+          currentParaLines.push(normalizedLine);
+        } else {
+          const lastIdx = currentParaLines.length - 1;
+          currentParaLines[lastIdx] = `${currentParaLines[lastIdx]} ${normalizedLine}`;
         }
       }
-      currentPara.push(line.text);
     }
-    if (currentPara.length > 0) {
-      paragraphs.push(currentPara.join(' '));
-    }
+    flushParagraph();
 
-    const pageText = paragraphs.join('\n\n').trim();
+    for (const img of rawPage.imageMarkers) {
+      pageBlocks.push({ y: img.y, text: img.marker });
+    }
+    pageBlocks.sort((a, b) => b.y - a.y);
+
+    const pageText = pageBlocks
+      .map((b) => b.text)
+      .filter(Boolean)
+      .join('\n\n')
+      .trim();
     totalTextChars += pageText.length;
 
     pages.push({
-      pageNumber: pageNum,
+      pageNumber: rawPage.pageNumber,
       text: pageText,
       styles: spans.slice(0, 80),
-      imageCount,
+      imageCount: rawPage.imageCount,
     });
   }
 
@@ -356,7 +787,50 @@ function resolveZipRelativePath(baseFilePath: string, relativeHref: string): str
   return segments.join('/');
 }
 
-function extractTextFromHtmlString(html: string): string {
+function wrapInlineFormat(text: string, marker: '***' | '**' | '*'): string {
+  const collapsed = text.replace(/[ \t]+/g, ' ');
+  if (!collapsed.trim()) return collapsed;
+  const lead = collapsed.match(/^\s*/)?.[0] ?? '';
+  const trail = collapsed.match(/\s*$/)?.[0] ?? '';
+  const core = collapsed.trim();
+  if (!core) return collapsed;
+  return `${lead}${marker}${core}${marker}${trail}`;
+}
+
+function serializeHtmlInline(
+  node: Node,
+  imageCounterRef: { count: number }
+): string {
+  if (node.nodeType === 3) {
+    return (node.textContent ?? '').replace(/\s+/g, ' ');
+  }
+  if (node.nodeType !== 1) return '';
+  const el = node as Element;
+  const tag = el.tagName.toUpperCase();
+  if (tag === 'BR') return '\n';
+  if (tag === 'IMG' || tag === 'SVG') {
+    imageCounterRef.count += 1;
+    const alt = el.getAttribute('alt')?.trim();
+    return alt
+      ? `\n\n[Imagen ${imageCounterRef.count}: ${alt}]\n\n`
+      : `\n\n[Imagen ${imageCounterRef.count}]\n\n`;
+  }
+  const inner = Array.from(el.childNodes)
+    .map((child) => serializeHtmlInline(child, imageCounterRef))
+    .join('');
+  if (tag === 'B' || tag === 'STRONG') {
+    return wrapInlineFormat(inner, '**');
+  }
+  if (tag === 'I' || tag === 'EM') {
+    return wrapInlineFormat(inner, '*');
+  }
+  return inner;
+}
+
+function extractTextFromHtmlString(
+  html: string,
+  imageCounterRef: { count: number } = { count: 0 }
+): string {
   if (typeof DOMParser === 'undefined') {
     return html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
   }
@@ -368,16 +842,61 @@ function extractTextFromHtmlString(html: string): string {
   if (!body) return '';
 
   const lines: string[] = [];
-  const blockTags = new Set(['H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'P', 'LI', 'BLOCKQUOTE', 'PRE']);
+  const blockTags = new Set([
+    'H1',
+    'H2',
+    'H3',
+    'H4',
+    'H5',
+    'H6',
+    'P',
+    'LI',
+    'BLOCKQUOTE',
+    'PRE',
+    'IMG',
+    'FIGURE',
+  ]);
+
+  const cleanBlock = (raw: string) =>
+    raw
+      .split('\n')
+      .map((l) => l.replace(/[ \t]+/g, ' ').trim())
+      .join('\n')
+      .trim();
 
   const walk = (node: Element) => {
     const tag = node.tagName.toUpperCase();
+    if (tag === 'UL' || tag === 'OL') {
+      const items = Array.from(node.children).filter(
+        (c) => c.tagName.toUpperCase() === 'LI'
+      );
+      items.forEach((li, idx) => {
+        const text = cleanBlock(serializeHtmlInline(li, imageCounterRef));
+        if (text) {
+          const prefix = tag === 'OL' ? `${idx + 1}. ` : '• ';
+          lines.push(`${prefix}${text}`);
+        }
+      });
+      return;
+    }
+
     if (blockTags.has(tag)) {
-      const text = (node.textContent ?? '').replace(/\s+/g, ' ').trim();
+      if (tag === 'IMG') {
+        imageCounterRef.count += 1;
+        const alt = node.getAttribute('alt')?.trim();
+        lines.push(
+          alt
+            ? `[Imagen ${imageCounterRef.count}: ${alt}]`
+            : `[Imagen ${imageCounterRef.count}]`
+        );
+        return;
+      }
+      const text = cleanBlock(serializeHtmlInline(node, imageCounterRef));
       if (!text) return;
       if (tag === 'H1') lines.push(`# ${text}`);
       else if (tag === 'H2') lines.push(`## ${text}`);
-      else if (tag === 'H3' || tag === 'H4' || tag === 'H5' || tag === 'H6') lines.push(`### ${text}`);
+      else if (tag === 'H3' || tag === 'H4' || tag === 'H5' || tag === 'H6')
+        lines.push(`### ${text}`);
       else if (tag === 'LI') lines.push(`• ${text}`);
       else lines.push(text);
       return;
@@ -385,7 +904,7 @@ function extractTextFromHtmlString(html: string): string {
 
     const childElements = Array.from(node.children);
     if (childElements.length === 0) {
-      const text = (node.textContent ?? '').replace(/\s+/g, ' ').trim();
+      const text = cleanBlock(serializeHtmlInline(node, imageCounterRef));
       if (text) lines.push(text);
       return;
     }
@@ -437,6 +956,18 @@ export async function parseDocxArrayBuffer(
 
   const paragraphs: string[] = [];
   const pElements = getElementsByLocalName(xmlDoc, 'p');
+  let imageCounter = 0;
+
+  const isDocxPropEnabled = (parent: Element, propLocalName: string): boolean => {
+    const propEls = getElementsByLocalName(parent, propLocalName);
+    if (propEls.length === 0) return false;
+    const val = (
+      propEls[0].getAttribute('w:val') ||
+      propEls[0].getAttribute('val') ||
+      ''
+    ).toLowerCase();
+    return val !== '0' && val !== 'false' && val !== 'off';
+  };
 
   for (const pEl of pElements) {
     let headingPrefix = '';
@@ -455,23 +986,83 @@ export async function parseDocxArrayBuffer(
       headingPrefix = '### ';
     }
 
-    const runsText: string[] = [];
-    const descendants = pEl.getElementsByTagName('*');
-    for (let i = 0; i < descendants.length; i += 1) {
-      const node = descendants[i];
-      const lname = node.localName || node.tagName.split(':').pop() || '';
-      if (lname === 't' || lname === 'delText') {
-        runsText.push(node.textContent ?? '');
-      } else if (lname === 'tab') {
-        runsText.push(' ');
-      } else if (lname === 'br') {
-        runsText.push('\n');
+    const isListParagraph = getElementsByLocalName(pEl, 'numPr').length > 0;
+    const runSegments: Array<{ text: string; bold: boolean; italic: boolean }> = [];
+
+    const childNodes = Array.from(pEl.childNodes).filter(
+      (n): n is Element => n.nodeType === 1
+    );
+
+    for (const child of childNodes) {
+      const childName = child.localName || child.tagName.split(':').pop() || '';
+      if (childName !== 'r' && childName !== 'hyperlink') continue;
+
+      const runs =
+        childName === 'r' ? [child] : getElementsByLocalName(child, 'r');
+
+      for (const rEl of runs) {
+        const rPr = getElementsByLocalName(rEl, 'rPr')[0];
+        const bold = rPr ? isDocxPropEnabled(rPr, 'b') : false;
+        const italic = rPr ? isDocxPropEnabled(rPr, 'i') : false;
+
+        const descendants = rEl.getElementsByTagName('*');
+        const buf: string[] = [];
+        for (let i = 0; i < descendants.length; i += 1) {
+          const node = descendants[i];
+          const lname = node.localName || node.tagName.split(':').pop() || '';
+          if (lname === 't' || lname === 'delText') {
+            buf.push(node.textContent ?? '');
+          } else if (lname === 'tab') {
+            buf.push(' ');
+          } else if (lname === 'br') {
+            buf.push('\n');
+          } else if (lname === 'drawing' || lname === 'pict') {
+            imageCounter += 1;
+            buf.push(`\n\n[Imagen ${imageCounter}]\n\n`);
+          }
+        }
+        const chunk = buf.join('');
+        if (chunk) {
+          const prevSeg = runSegments[runSegments.length - 1];
+          if (prevSeg && prevSeg.bold === bold && prevSeg.italic === italic) {
+            prevSeg.text += chunk;
+          } else {
+            runSegments.push({ text: chunk, bold, italic });
+          }
+        }
       }
     }
 
-    const line = runsText.join('').replace(/[ \t]+/g, ' ').trim();
-    if (line) {
-      paragraphs.push(headingPrefix ? `${headingPrefix}${line}` : line);
+    const formatted = runSegments
+      .map((seg) => {
+        if (!seg.bold && !seg.italic) return seg.text;
+        return seg.text
+          .split('\n')
+          .map((sub) => {
+            if (!sub.trim()) return sub;
+            const marker: '***' | '**' | '*' =
+              seg.bold && seg.italic ? '***' : seg.bold ? '**' : '*';
+            return wrapInlineFormat(sub, marker);
+          })
+          .join('\n');
+      })
+      .join('')
+      .split('\n')
+      .map((l) => l.replace(/[ \t]+/g, ' ').trim())
+      .join('\n')
+      .trim();
+
+    if (formatted) {
+      if (headingPrefix) {
+        paragraphs.push(`${headingPrefix}${formatted}`);
+      } else if (
+        isListParagraph &&
+        !/^(?:[•\-*]|\d+[.)])\s+/.test(formatted)
+      ) {
+        paragraphs.push(`• ${formatted}`);
+      } else {
+        paragraphs.push(formatted);
+      }
     }
   }
 
@@ -563,11 +1154,12 @@ export async function parseEpubArrayBuffer(
   }
 
   const pages: DocumentPage[] = [];
+  const epubImageCounter = { count: 0 };
   for (const chapPath of chapterPaths) {
     const chapFile = zip.file(chapPath);
     if (!chapFile) continue;
     const rawHtml = await chapFile.async('string');
-    const cleanText = extractTextFromHtmlString(rawHtml);
+    const cleanText = extractTextFromHtmlString(rawHtml, epubImageCounter);
     if (!cleanText) continue;
 
     const virtualPages = splitPlainTextIntoVirtualPages(cleanText, 3000);
@@ -659,13 +1251,14 @@ export async function readDocumentFile(file: File): Promise<ParsedDocumentPayloa
 
 export function buildAnalysisStartText(
   pages: DocumentPage[],
-  maxPages = 10,
-  maxChars = 9500
+  maxPages = 20,
+  maxChars = 18000
 ): string {
+  const cleanedPages = cleanStoredDocumentPages(pages);
   const parts: string[] = [];
   let total = 0;
 
-  for (const page of pages.slice(0, maxPages)) {
+  for (const page of cleanedPages.slice(0, maxPages)) {
     const chunk = `⟦P${page.pageNumber}⟧\n${page.text}`;
     if (total + chunk.length > maxChars) {
       const remaining = Math.max(0, maxChars - total);
@@ -684,47 +1277,83 @@ export function buildAnalysisStartText(
 export function extractCandidateHeadings(
   pages: DocumentPage[],
   maxCandidates = 180,
-  maxChars = 6500
+  maxChars = 8500
 ): string {
-  const candidates: string[] = [];
+  const cleanedPages = cleanStoredDocumentPages(pages);
+  const primaryCandidates: string[] = [];
+  const secondaryCandidates: string[] = [];
   const seen = new Set<string>();
-  let totalChars = 0;
 
-  for (const page of pages) {
+  for (const page of cleanedPages) {
     const lines = page.text
       .split(/\r?\n/)
       .map((l) => l.trim())
-      .filter((l) => l.length >= 2 && l.length < 90);
+      .filter((l) => l.length >= 2 && l.length < 130);
 
     for (const line of lines) {
-      const cleaned = line.replace(/^#{1,6}\s+/, '').trim();
-      if (!cleaned || cleaned.length >= 90) continue;
-      const lower = cleaned.toLowerCase();
+      if (/^\[Imagen\s+\d+/i.test(line)) continue;
+      if (/^(?:[•●▪◦–-]|\*\s+)/.test(line)) continue;
 
-      const hasKeyword = HEADING_KEYWORDS.some((kw) => lower.includes(kw));
-      const hasNumbering = /^(\d+(\.\d+){0,2}|[IVXLCDM]+\.)\s+\S+/.test(cleaned);
+      const isH1 = /^#\s+/.test(line);
+      const isH2 = /^##\s+/.test(line);
+      const isBoldWrapped = /^\*{2,3}[^*\n]+\*{2,3}$/.test(line);
+      const cleaned = line
+        .replace(/^#{1,6}\s+/, '')
+        .replace(/^\*{1,3}(.+?)\*{1,3}$/, '$1')
+        .replace(/\*{1,3}/g, '')
+        .trim();
+
+      if (!cleaned || cleaned.length >= 115) continue;
+      if (isStandalonePageNumberLine(cleaned) || isCopyrightOrBoilerplateLine(cleaned)) {
+        continue;
+      }
+
+      const startsWithStructuralKeyword = STRUCTURAL_HEADING_START_RE.test(cleaned);
+      const isNumberedChapter =
+        /^(?:chapter|cap[ií]tulo|part|parte|section|secci[oó]n)\s+(?:\d+|[IVXLCDM]+)\b/i.test(
+          cleaned
+        );
       const isAllCaps =
         cleaned.length >= 4 &&
+        cleaned.length < 85 &&
         cleaned === cleaned.toUpperCase() &&
-        /[A-ZÁÉÍÓÚÑ]/.test(cleaned);
-      const isMarkdownHeading = /^#{1,6}\s+/.test(line);
+        /[A-ZÁÉÍÓÚÑ]/.test(cleaned) &&
+        !/[.,;!?]$/.test(cleaned);
+      const isStandaloneBold =
+        isBoldWrapped &&
+        cleaned.length < 85 &&
+        !/[.,;:!?]$/.test(cleaned) &&
+        !/^\d+[.)]\s+/.test(cleaned);
 
-      if (hasKeyword || hasNumbering || isAllCaps || isMarkdownHeading) {
-        const entry = `p${page.pageNumber}: ${cleaned}`;
+      if (isH1 || startsWithStructuralKeyword || isNumberedChapter) {
+        const tag = isH1 ? 'H1' : 'CAPITULO';
+        const entry = `p${page.pageNumber} [${tag}]: ${cleaned}`;
         if (!seen.has(entry)) {
-          if (totalChars + entry.length + 1 > maxChars) {
-            return candidates.join('\n') || 'p1: Inicio del documento';
-          }
           seen.add(entry);
-          candidates.push(entry);
-          totalChars += entry.length + 1;
-          if (candidates.length >= maxCandidates) {
-            return candidates.join('\n');
-          }
+          primaryCandidates.push(entry);
+        }
+      } else if (isH2 || isAllCaps || isStandaloneBold) {
+        const tag = isH2 ? 'H2' : 'SUBTITULO';
+        const entry = `p${page.pageNumber} [${tag}]: ${cleaned}`;
+        if (!seen.has(entry)) {
+          seen.add(entry);
+          secondaryCandidates.push(entry);
         }
       }
     }
   }
 
-  return candidates.join('\n') || 'p1: Inicio del documento';
+  // Always preserve primary H1 / chapter candidates before adding H2 / subtitle candidates
+  const merged = [...primaryCandidates, ...secondaryCandidates];
+  const out: string[] = [];
+  let totalChars = 0;
+
+  for (const entry of merged) {
+    if (out.length >= maxCandidates) break;
+    if (totalChars + entry.length + 1 > maxChars) break;
+    out.push(entry);
+    totalChars += entry.length + 1;
+  }
+
+  return out.join('\n') || 'p1: Inicio del documento';
 }

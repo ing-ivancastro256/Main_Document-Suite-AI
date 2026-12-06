@@ -1,3 +1,5 @@
+import type { ProviderId } from '@/lib/types/domain';
+
 export type BrandingSourceType = 'html' | 'imagen' | 'portada' | 'url';
 
 export type BrandingDestination =
@@ -186,6 +188,8 @@ export interface SavedBrandingExtraction {
   markdowns: Record<string, string>;
   status: 'ok' | 'error' | 'parcial';
   error?: string;
+  requestedProviderId?: ProviderId;
+  usedProviderId?: ProviderId;
   requestedModelId?: string;
   usedModelId?: string;
   fallbackTriggered?: boolean;

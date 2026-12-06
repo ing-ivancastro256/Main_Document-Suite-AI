@@ -4,7 +4,7 @@ import {
   invokeGeminiBrandingStep1,
   type BrandingStep1Part,
 } from '@/lib/ai/server-providers';
-import { isValidHex6 } from '@/lib/branding/colors-wcag';
+import { isValidHex6, parseAnyColorToHex } from '@/lib/branding/colors-wcag';
 import { STEP1_EXTRACTION_PROMPT } from '@/lib/branding/prompts-matrix';
 import type {
   BrandingExtractionJSON,
@@ -13,6 +13,7 @@ import type {
   HtmlTechnicalDigest,
 } from '@/lib/branding/types';
 import type { Schema } from '@google/genai';
+import type { ProviderId } from '@/lib/types/domain';
 
 const URL_FALLBACK_ERROR =
   'No se pudo leer esa página. Abre la web, guárdala con «Guardar como» y sube el HTML, o sube una captura.';
@@ -189,6 +190,15 @@ const STEP1_RESPONSE_SCHEMA: Schema = {
   ],
 };
 
+function tryCoerceHex6(raw: string | null | undefined): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (isValidHex6(trimmed)) return trimmed.toUpperCase();
+  const parsed = parseAnyColorToHex(trimmed);
+  return parsed?.hex ?? null;
+}
+
 function extractAndValidateStep1Json(raw: string): BrandingExtractionJSON {
   const cleaned = raw
     .trim()
@@ -204,7 +214,11 @@ function extractAndValidateStep1Json(raw: string): BrandingExtractionJSON {
     const start = cleaned.indexOf('{');
     const end = cleaned.lastIndexOf('}');
     if (start >= 0 && end > start) {
-      parsed = JSON.parse(cleaned.slice(start, end + 1));
+      try {
+        parsed = JSON.parse(cleaned.slice(start, end + 1));
+      } catch {
+        throw new Error('El modelo no devolvió un JSON válido en el paso de extracción.');
+      }
     } else {
       throw new Error('El modelo no devolvió un JSON válido en el paso de extracción.');
     }
@@ -220,31 +234,43 @@ function extractAndValidateStep1Json(raw: string): BrandingExtractionJSON {
   }
 
   for (const color of obj.colores) {
-    if (!isValidHex6(color.hex)) {
+    const normalizedHex = tryCoerceHex6(color.hex);
+    if (!normalizedHex) {
       throw new Error(
         `El color "${color.nombre}" tiene un valor HEX inválido ("${color.hex}"). Se requiere formato #RRGGBB.`
       );
     }
-    color.hex = color.hex.trim().toUpperCase();
+    if (!color.original && normalizedHex !== color.hex.trim().toUpperCase()) {
+      color.original = color.hex;
+    }
+    color.hex = normalizedHex;
+
     if (color.hex_oscuro !== null && color.hex_oscuro !== undefined) {
-      if (!isValidHex6(color.hex_oscuro)) {
-        throw new Error(
-          `El color oscuro de "${color.nombre}" tiene un valor HEX inválido ("${color.hex_oscuro}").`
-        );
+      const normalizedDark = tryCoerceHex6(color.hex_oscuro);
+      if (normalizedDark) {
+        color.hex_oscuro = normalizedDark;
+      } else {
+        const lowerDark = String(color.hex_oscuro).trim().toLowerCase();
+        if (!lowerDark || lowerDark === 'null' || lowerDark === 'none' || lowerDark === 'transparent') {
+          color.hex_oscuro = null;
+        } else {
+          throw new Error(
+            `El color oscuro de "${color.nombre}" tiene un valor HEX inválido ("${color.hex_oscuro}").`
+          );
+        }
       }
-      color.hex_oscuro = color.hex_oscuro.trim().toUpperCase();
     }
   }
 
   if (Array.isArray(obj.bordes_px)) {
     for (const border of obj.bordes_px) {
       if (border.color_hex !== null && border.color_hex !== undefined) {
-        if (!isValidHex6(border.color_hex)) {
-          throw new Error(
-            `El borde "${border.nombre}" tiene un color_hex inválido ("${border.color_hex}").`
-          );
+        const normalizedBorderHex = tryCoerceHex6(border.color_hex);
+        if (normalizedBorderHex) {
+          border.color_hex = normalizedBorderHex;
+        } else {
+          border.color_hex = null;
         }
-        border.color_hex = border.color_hex.trim().toUpperCase();
       }
     }
   }
@@ -255,6 +281,7 @@ function extractAndValidateStep1Json(raw: string): BrandingExtractionJSON {
 export async function POST(req: NextRequest) {
   try {
     const body = (await req.json()) as {
+      providerId?: ProviderId;
       modelId?: string;
       apiKey?: string;
       sourceType?: BrandingSourceType;
@@ -263,8 +290,10 @@ export async function POST(req: NextRequest) {
       imageMimeType?: string;
       dominantColors?: DominantColor[];
       url?: string;
+      customSystemPrompt?: string;
     };
 
+    const providerId: ProviderId = body.providerId ?? 'gemini';
     const modelId = body.modelId?.trim() || 'gemini-3.1-flash-lite';
     const sourceType = body.sourceType;
     if (!sourceType) {
@@ -321,7 +350,7 @@ export async function POST(req: NextRequest) {
           { status: 400 }
         );
       }
-      useUrlContext = true;
+      useUrlContext = providerId === 'gemini';
       parts.push({
         text: `FUENTE (tipo: url): ${targetUrl}
 Intenta leer los estilos CSS y tokens visuales reales de esa URL.
@@ -367,9 +396,11 @@ Devuelve ÚNICAMENTE un JSON válido que cumpla exactamente este esquema:
       let result;
       try {
         result = await invokeGeminiBrandingStep1({
+          providerId,
           modelId: usedModelId,
           apiKey: body.apiKey,
-          systemInstruction: STEP1_EXTRACTION_PROMPT,
+          systemInstruction:
+            body.customSystemPrompt?.trim() || STEP1_EXTRACTION_PROMPT,
           parts: attemptParts,
           jsonSchema: useUrlContext ? undefined : STEP1_RESPONSE_SCHEMA,
           useUrlContext,

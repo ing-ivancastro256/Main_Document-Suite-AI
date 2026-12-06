@@ -14,6 +14,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { PageHeader } from '@/components/layout/PageHeader';
+import { ActivityView } from '@/components/views/ActivityView';
 import { useApp } from '@/components/providers/AppProviders';
 import { AlertBanner } from '@/components/ui/AlertBanner';
 import { Button } from '@/components/ui/Button';
@@ -39,10 +40,16 @@ import {
   formatDateTime,
   generateId,
   maskApiKey,
+  parseJsonResponseSafely,
   TARGET_LANGUAGES,
 } from '@/lib/utils';
 
-type SettingsTab = 'proveedores' | 'respaldo' | 'preferencias' | 'errores';
+type SettingsTab =
+  | 'actividad'
+  | 'proveedores'
+  | 'respaldo'
+  | 'preferencias'
+  | 'errores';
 
 export function SettingsView({
   initialTab = 'proveedores',
@@ -122,8 +129,13 @@ export function SettingsView({
   };
 
   const handleTestConnection = async (provider: AIProviderConfig) => {
+    const enabledModels = provider.models.filter((m) => m.enabled !== false);
     const effectiveModelId =
-      provider.defaultModelId || provider.models[0]?.id || '';
+      enabledModels.find((m) => m.id === provider.defaultModelId)?.id ||
+      enabledModels[0]?.id ||
+      provider.defaultModelId ||
+      provider.models[0]?.id ||
+      '';
     setTestingId(provider.id);
     try {
       const res = await fetch('/api/ai/test-connection', {
@@ -135,22 +147,26 @@ export function SettingsView({
           apiKey: provider.apiKey,
         }),
       });
-      const data = (await res.json()) as {
+      const data = await parseJsonResponseSafely<{
         ok: boolean;
         message?: string;
         error?: string;
-      };
+      }>(res);
       const now = new Date().toISOString();
+      const testSucceeded = Boolean(data.ok);
       await persistProvider({
         ...provider,
         lastTestedAt: now,
-        lastTestOk: Boolean(data.ok),
+        lastTestOk: testSucceeded,
+        enabled: testSucceeded ? provider.enabled : false,
       });
-      if (data.ok) {
+      if (testSucceeded) {
         notify({
           tone: 'success',
           title: `${provider.name}: conexión verificada`,
-          description: data.message,
+          description: provider.enabled
+            ? data.message
+            : `${data.message ?? 'Conexión válida.'} Ya puedes activarlo con la casilla «Activo».`,
         });
       } else {
         const entry = await recordAppError({
@@ -168,6 +184,13 @@ export function SettingsView({
         });
       }
     } catch (err) {
+      const now = new Date().toISOString();
+      await persistProvider({
+        ...provider,
+        lastTestedAt: now,
+        lastTestOk: false,
+        enabled: false,
+      });
       const entry = await recordAppError({
         module: 'Configuración · Proveedores',
         action: `Probar conexión (${provider.name})`,
@@ -183,6 +206,27 @@ export function SettingsView({
     } finally {
       setTestingId(null);
     }
+  };
+
+  const handleToggleModelEnabled = async (
+    provider: AIProviderConfig,
+    modelId: string,
+    checked: boolean
+  ) => {
+    const updatedModels = provider.models.map((m) =>
+      m.id === modelId ? { ...m, enabled: checked } : m
+    );
+    const enabledOnes = updatedModels.filter((m) => m.enabled !== false);
+    const nextDefault =
+      enabledOnes.find((m) => m.id === provider.defaultModelId)?.id ??
+      enabledOnes[0]?.id ??
+      provider.defaultModelId;
+    await persistProvider({
+      ...provider,
+      models: updatedModels,
+      defaultModelId: nextDefault,
+      enabled: enabledOnes.length === 0 ? false : provider.enabled,
+    });
   };
 
   const handleUpdateModelRate = async (
@@ -396,7 +440,7 @@ export function SettingsView({
     <div>
       <PageHeader
         title="Configuración"
-        subtitle="Proveedores de IA, catálogo de modelos, respaldos locales y preferencias de interfaz."
+        subtitle="Actividad de prompts ejecutados, proveedores de IA, catálogo de modelos, respaldos locales y preferencias de interfaz."
         breadcrumbs={[{ label: 'Inicio', href: '/' }, { label: 'Configuración' }]}
       />
 
@@ -407,6 +451,7 @@ export function SettingsView({
       >
         {(
           [
+            ['actividad', 'Actividad'],
             ['proveedores', 'Proveedores de IA'],
             ['respaldo', 'Respaldo'],
             ['preferencias', 'Preferencias'],
@@ -436,6 +481,8 @@ export function SettingsView({
         ))}
       </div>
 
+      {activeTab === 'actividad' && <ActivityView embedded />}
+
       {activeTab === 'proveedores' && (
         <div className="space-y-5">
           <AlertBanner tone="warning" title="Aviso de entorno prototipo">
@@ -449,6 +496,12 @@ export function SettingsView({
           ) : (
             providers.map((provider) => {
               const revealed = Boolean(revealedKeys[provider.id]);
+              const isVerified = provider.lastTestOk === true;
+              const enabledModelsCount = provider.models.filter(
+                (m) => m.enabled !== false
+              ).length;
+              const canToggleActive =
+                (isVerified && enabledModelsCount > 0) || Boolean(provider.enabled);
               return (
                 <Card key={provider.id}>
                   <CardHeader>
@@ -457,34 +510,79 @@ export function SettingsView({
                         {provider.name}
                       </h2>
                       <StatusBadge
-                        tone={provider.enabled ? 'success' : 'neutral'}
-                        label={provider.enabled ? 'Habilitado' : 'Inactivo'}
+                        tone={provider.enabled && isVerified ? 'success' : 'neutral'}
+                        label={
+                          provider.enabled && isVerified
+                            ? 'Habilitado y verificado'
+                            : provider.enabled
+                              ? 'Activo (sin verificar)'
+                              : 'Inactivo'
+                        }
                       />
                       {provider.id === 'gemini' &&
                         geminiEnvConfigured &&
                         !provider.apiKey.trim() && (
                           <StatusBadge
-                            tone="success"
-                            label="API Key AI Studio activa"
+                            tone="info"
+                            label="API Key AI Studio detectada"
                           />
                         )}
-                      {provider.lastTestedAt && (
+                      {provider.lastTestedAt ? (
                         <StatusBadge
                           tone={provider.lastTestOk ? 'info' : 'error'}
                           label={
                             provider.lastTestOk ? 'Conexión verificada' : 'Error de prueba'
                           }
                         />
+                      ) : (
+                        <StatusBadge tone="warning" label="Pendiente de verificar" />
                       )}
                     </div>
                     <div className="flex items-center gap-2">
-                      <label className="inline-flex items-center gap-2 text-xs font-medium text-[var(--text)] cursor-pointer">
+                      <label
+                        className={cn(
+                          'inline-flex items-center gap-2 text-xs font-medium',
+                          canToggleActive
+                            ? 'text-[var(--text)] cursor-pointer'
+                            : 'text-[var(--text-muted)] cursor-not-allowed opacity-70'
+                        )}
+                        title={
+                          !isVerified
+                            ? 'Primero verifica la conexión con «Probar conexión» para activar este proveedor'
+                            : enabledModelsCount === 0
+                              ? 'Activa al menos un modelo en la tabla inferior'
+                              : 'Activar o desactivar proveedor'
+                        }
+                      >
                         <input
                           type="checkbox"
                           checked={Boolean(provider.enabled)}
-                          onChange={(e) =>
-                            persistProvider({ ...provider, enabled: e.target.checked })
-                          }
+                          disabled={!canToggleActive}
+                          onChange={(e) => {
+                            const nextChecked = e.target.checked;
+                            if (nextChecked && !isVerified) {
+                              notify({
+                                tone: 'warning',
+                                title: 'Verifica la conexión primero',
+                                description:
+                                  'Pulsa «Probar conexión» antes de activar este proveedor.',
+                              });
+                              return;
+                            }
+                            if (nextChecked && enabledModelsCount === 0) {
+                              notify({
+                                tone: 'warning',
+                                title: 'Sin modelos habilitados',
+                                description:
+                                  'Habilita al menos un modelo del catálogo antes de activar el proveedor.',
+                              });
+                              return;
+                            }
+                            void persistProvider({
+                              ...provider,
+                              enabled: nextChecked,
+                            });
+                          }}
                           className="rounded border-[var(--border)]"
                         />
                         <span>Activo</span>
@@ -501,6 +599,12 @@ export function SettingsView({
                     </div>
                   </CardHeader>
                   <CardBody className="space-y-4">
+                    {!isVerified && (
+                      <AlertBanner tone="warning" title="Conexión pendiente de verificación">
+                        Primero pulsa <strong>Probar conexión</strong> para confirmar que la llave API funciona; solo los proveedores verificados y activos aparecerán en los desplegables de IA.
+                      </AlertBanner>
+                    )}
+
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                       <div>
                         <FieldLabel htmlFor={`key-${provider.id}`}>
@@ -518,7 +622,13 @@ export function SettingsView({
                             type={revealed ? 'text' : 'password'}
                             value={provider.apiKey ?? ''}
                             onChange={(e) =>
-                              persistProvider({ ...provider, apiKey: e.target.value })
+                              persistProvider({
+                                ...provider,
+                                apiKey: e.target.value,
+                                lastTestOk: undefined,
+                                lastTestedAt: undefined,
+                                enabled: false,
+                              })
                             }
                             placeholder={
                               provider.id === 'gemini'
@@ -564,8 +674,13 @@ export function SettingsView({
                           }
                         >
                           {provider.models.map((m) => (
-                            <option key={m.id} value={m.id}>
+                            <option
+                              key={m.id}
+                              value={m.id}
+                              disabled={m.enabled === false}
+                            >
                               {m.label} ({m.id})
+                              {m.enabled === false ? ' [Deshabilitado]' : ''}
                             </option>
                           ))}
                         </SelectInput>
@@ -651,6 +766,7 @@ export function SettingsView({
                         <table className="w-full text-xs text-left border-collapse">
                           <thead>
                             <tr className="bg-[var(--surface-secondary)] border-b border-[var(--border)] text-[var(--text-muted)]">
+                              <th className="py-2 px-3">Activo</th>
                               <th className="py-2 px-3">Modelo</th>
                               <th className="py-2 px-3">ID</th>
                               <th className="py-2 px-3 text-right">Entrada ($/1M)</th>
@@ -659,62 +775,83 @@ export function SettingsView({
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-[var(--border)]">
-                            {provider.models.map((m) => (
-                              <tr key={m.id}>
-                                <td className="py-2 px-3 font-medium text-[var(--text)]">
-                                  {m.label}
-                                </td>
-                                <td className="py-2 px-3 font-mono-code text-[var(--text-muted)]">
-                                  {m.id}
-                                </td>
-                                <td className="py-2 px-3 text-right">
-                                  <input
-                                    type="number"
-                                    step="0.001"
-                                    min="0"
-                                    value={m.inputPerMillionUsd ?? 0}
-                                    onChange={(e) =>
-                                      handleUpdateModelRate(
-                                        provider,
-                                        m.id,
-                                        'inputPerMillionUsd',
-                                        e.target.value
-                                      )
-                                    }
-                                    aria-label={`Tarifa de entrada ${m.id}`}
-                                    className="w-24 h-7 px-2 text-right rounded border border-[var(--border)] bg-[var(--surface)] tabular-nums"
-                                  />
-                                </td>
-                                <td className="py-2 px-3 text-right">
-                                  <input
-                                    type="number"
-                                    step="0.001"
-                                    min="0"
-                                    value={m.outputPerMillionUsd ?? 0}
-                                    onChange={(e) =>
-                                      handleUpdateModelRate(
-                                        provider,
-                                        m.id,
-                                        'outputPerMillionUsd',
-                                        e.target.value
-                                      )
-                                    }
-                                    aria-label={`Tarifa de salida ${m.id}`}
-                                    className="w-24 h-7 px-2 text-right rounded border border-[var(--border)] bg-[var(--surface)] tabular-nums"
-                                  />
-                                </td>
-                                <td className="py-2 px-3 text-right">
-                                  <button
-                                    type="button"
-                                    onClick={() => requestRemoveModel(provider, m)}
-                                    aria-label={`Quitar modelo ${m.id}`}
-                                    className="p-1 text-[var(--text-muted)] hover:text-[var(--danger)] cursor-pointer"
-                                  >
-                                    <Trash2 className="w-3.5 h-3.5" />
-                                  </button>
-                                </td>
-                              </tr>
-                            ))}
+                            {provider.models.map((m) => {
+                              const modelActive = m.enabled !== false;
+                              return (
+                                <tr
+                                  key={m.id}
+                                  className={!modelActive ? 'opacity-60' : undefined}
+                                >
+                                  <td className="py-2 px-3">
+                                    <input
+                                      type="checkbox"
+                                      checked={modelActive}
+                                      onChange={(e) =>
+                                        void handleToggleModelEnabled(
+                                          provider,
+                                          m.id,
+                                          e.target.checked
+                                        )
+                                      }
+                                      aria-label={`Habilitar modelo ${m.id}`}
+                                      className="rounded border-[var(--border)] cursor-pointer"
+                                    />
+                                  </td>
+                                  <td className="py-2 px-3 font-medium text-[var(--text)]">
+                                    {m.label}
+                                  </td>
+                                  <td className="py-2 px-3 font-mono-code text-[var(--text-muted)]">
+                                    {m.id}
+                                  </td>
+                                  <td className="py-2 px-3 text-right">
+                                    <input
+                                      type="number"
+                                      step="0.001"
+                                      min="0"
+                                      value={m.inputPerMillionUsd ?? 0}
+                                      onChange={(e) =>
+                                        handleUpdateModelRate(
+                                          provider,
+                                          m.id,
+                                          'inputPerMillionUsd',
+                                          e.target.value
+                                        )
+                                      }
+                                      aria-label={`Tarifa de entrada ${m.id}`}
+                                      className="w-24 h-7 px-2 text-right rounded border border-[var(--border)] bg-[var(--surface)] tabular-nums"
+                                    />
+                                  </td>
+                                  <td className="py-2 px-3 text-right">
+                                    <input
+                                      type="number"
+                                      step="0.001"
+                                      min="0"
+                                      value={m.outputPerMillionUsd ?? 0}
+                                      onChange={(e) =>
+                                        handleUpdateModelRate(
+                                          provider,
+                                          m.id,
+                                          'outputPerMillionUsd',
+                                          e.target.value
+                                        )
+                                      }
+                                      aria-label={`Tarifa de salida ${m.id}`}
+                                      className="w-24 h-7 px-2 text-right rounded border border-[var(--border)] bg-[var(--surface)] tabular-nums"
+                                    />
+                                  </td>
+                                  <td className="py-2 px-3 text-right">
+                                    <button
+                                      type="button"
+                                      onClick={() => requestRemoveModel(provider, m)}
+                                      aria-label={`Quitar modelo ${m.id}`}
+                                      className="p-1 text-[var(--text-muted)] hover:text-[var(--danger)] cursor-pointer"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                    </button>
+                                  </td>
+                                </tr>
+                              );
+                            })}
                           </tbody>
                         </table>
                       </div>
